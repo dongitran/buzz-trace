@@ -8,4 +8,4 @@ export * from "./contract.js";
 export * from "./clients/index.js";
 export * from "./engine/index.js";
 export * from "./formatters/index.js";
-export { main, fetchThreadTelemetry, runInstallSkill, findPackageRoot, type InstallSkillOptions } from "./cli.js";
+export { main, fetchThreadTelemetry, runCalls, runInstallSkill, findPackageRoot, type InstallSkillOptions, type CallsFlags } from "./cli.js";

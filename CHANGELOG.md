@@ -5,6 +5,61 @@ All notable changes to `buzz-trace` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-05
+
+Runtimes now export one `LLM` span per model call with prompt, cache read/write, completion, and reasoning token counts, yet
+0.5.0 still counted calls with the tool-window heuristic (`countModelCalls`) and had no compact way to follow a whole session's
+LLM calls from start to end. On a live 8-call session (`f8cf7903…`, 11 tool spans, real prompts growing 19,680 → 32,970), 0.5.0
+printed `calls 12, ctx ~17,977` — wrong on both counts, and `transcript --verbose --json` weighed 38.8 KB while omitting
+reasoning tokens, cache writes, fresh input, and totals. buzz-trace now reads real per-call LLM spans directly, adds
+`buzz-trace calls` for a session-wide per-call view, and falls back to Phoenix's own `costSummary` when spans carry no cost.
+
+Verified live (read-only) against Phoenix:
+- `f8cf7903…` (1 turn, 8 calls): `calls 8, ctx 32,970` (19,680 → 32,970, +13,290, 1.68x); prompt 215,726 (fresh 39,122 · cache read 176,604, 81.9% hit); output 2,733 (of which 1,303 reasoning, 47.7%); Phoenix cost `$0.0924`.
+- `27e5ef40…` (1 turn, 6 calls): prompt 152,555 (19,703 → 31,179, fresh 37,330 · cache read 115,225, 75.5% hit); output 2,765 (reasoning 1,531); Phoenix cost `$0.0854`.
+- `4a41246a…` (1 turn, 3 calls): prompt 60,242 (19,601 → 20,703, fresh 24,801 · cache read 35,441, 58.8% hit); output 971 (reasoning 591); Phoenix cost `$0.0471`.
+- `5f74cba4…` (3 turns, 9 calls, cache writes): prompt 570,410 (51,833 → 72,817, fresh 18 · cache read 497,577, 87.2% hit · cache write 72,815); output 792; Phoenix cost `$0.2398`.
+- Legacy single-summary-LLM-span session (`50d15fec…`, 1 turn, 1 summary span wrapping 2 tools): preserved `calls 3, ctx ~44,333`, span cost `$0.1901`, labelled `summary (~3 calls est.)` in `calls`.
+- Zero-LLM-span session (`e5c215b3…`): renders cleanly with `(no per-call LLM spans recorded)` and exit code 0.
+
+### Fixed
+- **Model calls and per-call context from real LLM spans.** When a turn carries per-call LLM spans (2+ LLM spans, or 1 LLM span
+  that carries a per-call index such as `llm.iteration` / `*.llm_call.index` or does not wrap tool executions), `modelCalls` is
+  the span count, `contextPerCall` is the **peak** (`max`) prompt across calls (so `TOKEN_BLOAT`, `TOKEN_INFLATION`,
+  `CONTEXT_GROWTH`, and `diff` catch mid-turn and end-of-turn window pressure rather than masking spikes behind an average), and
+  `call_prompt_tokens` exposes the full per-call series (`model_calls_source: "spans"`). The tool-window heuristic
+  (`model_calls_source: "estimated"`) is kept only for turns with no LLM spans or a legacy single turn-summary LLM span wrapping
+  tool executions.
+- **No root-span token double-counting.** When a trace carries explicit child LLM spans alongside a root `agent_turn` span that
+  also carries summary `llm.token_count.*` and `llm.model_name`, tokens are summed only from the child LLM spans.
+
+### Added
+- **`buzz-trace calls <thread_id>`**: session-wide per-call LLM table across every turn with model, duration, total input, fresh
+  (uncached) input, cache read, cache write, output, reasoning (of which), total tokens, per-call cost, tools asked (consecutive
+  duplicates collapsed as `tool×N` in table/compact forms), per-turn subtotals, and session totals (cache hit rate, fresh input,
+  context growth first → last / peak, cost). Supports `--turn`, `--last`, `--agent`, `--compact`, `--json`, `--flat`,
+  `--markdown`, and `--no-color`; refuses inapplicable flags (`--dialogue`, `--tool`, `--tool-input`, `--failures`, non-positive
+  `--turn`/`--last`) before Phoenix is queried. Compact JSON (`--compact --json --flat`) uses ~80 tokens plus ~45–50 tokens per
+  call (~460 tokens for an 8-call turn vs ~10k+ for `transcript --verbose --json`).
+- **Canonical token decomposition (`src/engine/llm-spans.ts`)**: defined once across OpenInference (`llm.token_count.*`) and
+  OpenTelemetry (`gen_ai.usage.*`): `Input = Fresh + Cache Read + Cache Write`, `Output` includes `Reasoning` ("of which"),
+  `Total = Input + Output`, `Cache Hit Rate = Cache Read / Input`.
+- **Phoenix GraphQL `costSummary` fallback**: when a cost-displaying command (`inspect`, `query`, `analyze`, `calls`, `watch`)
+  sees token-bearing turns with no `llm.cost.total` attribute, buzz-trace reads session, per-trace, and per-LLM-span costs via
+  read-only `GET /graphql` using the existing credentials (no writes, no new credentials, no extra request when `llm.cost.total`
+  is already present or on `transcript`/`diff`/`context`). Provenance is labelled `cost_source: "phoenix"` (or `"mixed"`) in JSON
+  and `(Phoenix)` in terminal and Markdown. Models unpriced in Phoenix (`cost == 0` with `tokens > 0`) stay `null`.
+- **`transcript --verbose` enrichment**: `model` steps now also report `fresh_input_tokens`, `cache_write_tokens`, and
+  `reasoning_tokens` (additive in JSON; shown in terminal and Markdown when non-zero).
+
+### Rules
+- **Numeric-only default in `calls`.** `calls` never prints prompt text, tool outputs, or model reasoning text, keeping it safe
+  to share and within a predictable token budget. Control characters in metadata (agent/model/tool names) are escaped in terminal
+  and Markdown output and preserved verbatim in JSON.
+- **Honest provenance everywhere.** Measured per-call ranges drop the estimate `~` (`19,680 → 32,970 across 8 calls`); heuristic
+  estimates keep `~`; Phoenix-computed costs carry `(Phoenix)` / `cost_source: "phoenix"`; legacy summary spans are labelled
+  `summary (~N calls est.)` and excluded from per-call context growth.
+
 ## [0.5.0] - 2026-11-11
 
 `inspect` and `query` keep 80 characters of a tool's input and never read what the tool returned, so a conversation (a huddle, a

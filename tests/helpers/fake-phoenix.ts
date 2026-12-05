@@ -55,6 +55,12 @@ export interface FakeAnnotation {
   explanation?: string | null;
 }
 
+export interface FakeSessionCosts {
+  sessionCost?: number | null;
+  traceCosts?: Record<string, number | null>;
+  spanCosts?: Record<string, number | null>;
+}
+
 export class FakePhoenix {
   calls: FakeCall[] = [];
   projects: FakeProject[] = [
@@ -63,6 +69,12 @@ export class FakePhoenix {
   ];
   spans: Array<RestSpan & { project: string }> = [];
   sessions: FakeSession[] = [];
+  /** Phoenix server-side costSummary responses keyed by session_id, served on GET /graphql. */
+  sessionCosts = new Map<string, FakeSessionCosts>();
+  /** When set, GET /graphql responds with this HTTP status (e.g. 404 or 405). */
+  graphqlStatus: number | null = null;
+  /** When set, GET /graphql responds with GraphQL errors. */
+  graphqlErrors: Array<{ message: string }> | null = null;
   /** Span annotations, oldest first (a listing gives the newest first, as Phoenix does). */
   annotations: FakeAnnotation[] = [];
   /** The most rows a page of annotations holds, whatever `limit` asks for: a few rows are enough to test the cursor. */
@@ -245,8 +257,63 @@ export class FakePhoenix {
       }
       return this.annotationsResponse(p.name, call);
     }
+    if (call.path === "/graphql" && call.method === "GET") {
+      return this.graphqlResponse(call);
+    }
     return this.json({ detail: "Not Found" }, 404);
   };
+
+  private graphqlResponse(call: FakeCall): Response {
+    if (this.graphqlStatus !== null) {
+      return this.json({ detail: "GraphQL unavailable" }, this.graphqlStatus);
+    }
+    if (this.graphqlErrors) {
+      return this.json({ data: null, errors: this.graphqlErrors });
+    }
+    let vars: { id?: string } = {};
+    try {
+      vars = JSON.parse(call.query.get("variables") ?? "{}") as { id?: string };
+    } catch {
+      return this.json({ errors: [{ message: "Invalid variables JSON" }] }, 400);
+    }
+    const session = this.sessions.find((s) => `S-${s.session_id.slice(0, 6)}` === vars.id);
+    if (!session) {
+      return this.json({ data: { node: null } });
+    }
+    const configured = this.sessionCosts.get(session.session_id);
+    if (!configured) {
+      return this.json({ data: { node: { costSummary: { total: { cost: 0 } }, traces: { edges: [] } } } });
+    }
+    const sessionSpans = this.spans.filter((s) => s.project === session.project && s.attributes["session.id"] === session.session_id);
+    const traceIds = [...new Set([...sessionSpans.map((s) => s.context.trace_id), ...Object.keys(configured.traceCosts ?? {})])];
+    return this.json({
+      data: {
+        node: {
+          costSummary: { total: { cost: configured.sessionCost ?? 0 } },
+          traces: {
+            edges: traceIds.map((traceId) => {
+              const tSpans = this.spans.filter((s) => s.project === session.project && s.context.trace_id === traceId);
+              return {
+                node: {
+                  traceId,
+                  costSummary: { total: { cost: configured.traceCosts?.[traceId] ?? 0 } },
+                  spans: {
+                    edges: tSpans.map((sp) => ({
+                      node: {
+                        spanId: sp.context.span_id,
+                        spanKind: sp.span_kind.toLowerCase(),
+                        costSummary: { total: { cost: configured.spanCosts?.[sp.context.span_id] ?? 0 } },
+                      },
+                    })),
+                  },
+                },
+              };
+            }),
+          },
+        },
+      },
+    });
+  }
 
   project(identifier: string): FakeProject | undefined {
     return this.projects.find((p) => p.name === identifier || p.id === identifier);

@@ -68,12 +68,13 @@ export interface TraceDiffResult {
         delta_tokens: number;
       };
     };
-    /** The prompt tokens of one model call (estimated), when both turns have it: the totals above are summed over calls. */
+    /** The prompt tokens of one model call (peak from per-call spans, else estimated average), when both turns have it. */
     context_per_call?: {
       a: number;
       b: number;
       delta_tokens: number;
       pct_change: number;
+      measured?: boolean;
     };
     model_calls?: {
       a: number;
@@ -225,6 +226,7 @@ export class TraceDiffer {
                 b: turnB.contextPerCall,
                 delta_tokens: turnB.contextPerCall - turnA.contextPerCall,
                 pct_change: Number((((turnB.contextPerCall - turnA.contextPerCall) / turnA.contextPerCall) * 100).toFixed(2)),
+                ...(turnA.modelCallsSource === "spans" && turnB.modelCallsSource === "spans" ? { measured: true } : {}),
               },
               model_calls: {
                 a: turnA.modelCalls ?? 1,
@@ -358,8 +360,9 @@ export class TraceDiffer {
 
     const ctxDiff = result.diff.context_per_call;
     if (ctxDiff) {
+      const label = ctxDiff.measured ? "peak per model call" : "~per model call";
       lines.push(
-        `Context/call:      ${ctxDiff.a.toLocaleString()} -> ${ctxDiff.b.toLocaleString()} (Δ ${fmtDelta(ctxDiff.delta_tokens)}, ~per model call)`,
+        `Context/call:      ${ctxDiff.a.toLocaleString()} -> ${ctxDiff.b.toLocaleString()} (Δ ${fmtDelta(ctxDiff.delta_tokens)}, ${label})`,
       );
     }
 

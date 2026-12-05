@@ -42,7 +42,8 @@ export class MarkdownRenderer {
     );
     const cost = formatCost(t.totalCostUsd);
     if (cost) {
-      lines.push(`| **Total Cost** | \`${cost}\` |`);
+      const costNote = t.costSource === "phoenix" ? " (Phoenix)" : t.costSource === "mixed" ? " (span + Phoenix)" : "";
+      lines.push(`| **Total Cost** | \`${cost}\`${costNote} |`);
     }
     lines.push(`| **Total Latency** | \`${(t.totalDurationMs / 1000).toFixed(2)}s\` |`);
     lines.push("");

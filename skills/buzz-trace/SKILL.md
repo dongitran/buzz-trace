@@ -1,6 +1,6 @@
 ---
 name: buzz-trace
-description: Use when inspecting, debugging, or querying multi-agent Nostr threads, tool execution logs, or distributed telemetry traces with buzz-trace and Arize Phoenix, or when you need the full text of what a thread asked and answered (every tool's whole request and response, who said what in a huddle)
+description: Use when inspecting, debugging, or querying multi-agent Nostr threads, per-call LLM token and cache usage, tool execution logs, or distributed telemetry traces with buzz-trace and Arize Phoenix, or when you need the full text of what a thread asked and answered (every tool's whole request and response, who said what in a huddle)
 ---
 
 # buzz-trace
@@ -18,8 +18,10 @@ Distributed thread observability, AI query engine, and telemetry diagnostic CLI 
    - Edges have four strengths. No `edge` field in compact output means an exact link: the parent message started a turn, was taken into one, or a reply span recorded its id (an attribute, or a span annotation written afterwards: compact `parent_basis: "annotation"`). `"edge":"inferred"` means the parent message is recorded nowhere but exactly one turn could have posted it. `"edge":"ambiguous"` means several could have: there is **no `parent`**, and `candidates` lists them. `"edge":"thread_root"` means only the thread's root ties the turn to a turn. Agents started by one message are siblings, never parent and child.
    - Phoenix does not hold the id of a message an agent posted unless its runtime records it (`nostr.posted_event_id`) or someone wrote it as a span annotation of that name. Never treat an `inferred` edge as recorded, and never pick one of `candidates` yourself.
 3. **Tokens Are Summed Over Model Calls**:
-   - A turn's `tokens` add up every model call of the turn, and each tool step is one more call that re-reads the whole context. `calls` and `ctx` (shown when a turn made more than one call) give the estimated context of ONE call. Judge context size with `ctx`, never with `tokens`.
-   - `CONTEXT_GROWTH` means an agent's context per call keeps growing round after round in a thread session: look for a static block repeated in every prompt.
+   - A turn's `tokens` add up every model call of the turn, and each tool step is one more call that re-reads the whole context.
+   - When a runtime exports per-call LLM spans (`model_calls_source: "spans"`), `calls` is the exact span count and `ctx` is the **peak** prompt across calls (`call_prompt_tokens` holds the full series). For legacy runtimes that write one turn-summary LLM span wrapping tools (or zero LLM spans), buzz-trace falls back to the tool-window estimate (`model_calls_source: "estimated"`, average prompt per estimated call). Judge context pressure with `ctx`, never with `tokens`.
+   - Use `buzz-trace calls <thread_id> --compact --json --flat` to inspect every LLM call's fresh input, cache read/write, output, reasoning, and context growth without pulling full prompts or tool outputs.
+   - `CONTEXT_GROWTH` means an agent's peak context per call keeps growing round after round in a thread session: look for a static block repeated in every prompt.
 4. **Token-Budgeted Context Protection**:
    - Never load raw full-thread timelines into an LLM agent context window.
    - Always use `--compact --json` (add `--flat` for single-line zero-whitespace JSON) combined with filters (`--last 1`, `--failures`, `--turn N`) to keep query payloads under 200 tokens.
@@ -39,7 +41,9 @@ Distributed thread observability, AI query engine, and telemetry diagnostic CLI 
 | Inspect specific turn details | `buzz-trace query <thread_id> --turn <N> --tools --compact --json` | ~150 tokens |
 | Filter by specific agent | `buzz-trace query <thread_id> --agent <agent_name> --compact --json` | ~150 tokens |
 | Run automated diagnostics | `buzz-trace analyze <thread_id> --compact --json` | ~180 tokens |
-| Thread cost and who answered whom | `buzz-trace query <thread_id> --compact --json --flat` (`cost_usd`, `parent`, `edge`, `candidates`) | ~250 tokens a turn; add `--last N` |
+| Per-call LLM tokens, cache, reasoning & growth (compact) | `buzz-trace calls <thread_id> --compact --json --flat` | ~80 + ~45–50/call (~460 for 8 calls) |
+| Per-call LLM table for a whole session | `buzz-trace calls <thread_id> [--turn <N>] [--markdown]` | Terminal UI / Markdown |
+| Thread cost and who answered whom | `buzz-trace query <thread_id> --compact --json --flat` (`cost_usd`, `cost_source`, `parent`, `edge`, `candidates`) | ~250 tokens a turn; add `--last N` |
 | Which turn posted message X, what each turn posted | `buzz-trace inspect <thread_id>` (`Reply To`, `Posted`), or `--json` (`parent_message`, `posts`) | Terminal UI |
 | Messages steered into a running turn | `buzz-trace query <thread_id> --compact --json --flat` (`msgs`, `steered`, `steering`) | same |
 | Who said what, in order (a huddle, a thread) | `buzz-trace transcript <thread_id> --dialogue [--json --flat]` | whole text: ~100 tokens a line |
@@ -279,6 +283,28 @@ Read it like this:
 - `root_span: false` (`agent: null`) means the turn's process ended before its `agent_turn` span did. The steps are real; the agent, the end and the closing text are not recorded. `query` and `inspect` call such a turn `phoenix-twin`, which is only their default.
 - In a dialogue, `outcome: "interrupted"` means the agent was cut off by `interrupted_by` after saying `spoken`; `text` is what it meant to say. A message that started two turns (a restart) is listed under both and says `same message as turn N`.
 
+---
+
+### 13. Follow Every LLM Call Across a Session (`buzz-trace calls`, ~80 + ~45–50 tokens/call)
+
+To inspect input (total and fresh uncached), cache read, cache write, output, reasoning, context growth, and per-call cost across every turn of a session without loading sensitive prompt or tool text:
+
+```bash
+buzz-trace calls <thread_id> --compact --json --flat         # compact JSON (~460 tokens for an 8-call turn)
+buzz-trace calls <thread_id> --turn <N> --compact --json     # narrow a long session to one turn
+buzz-trace calls <thread_id>                                 # aligned terminal table with per-turn & session totals
+buzz-trace calls <thread_id> --markdown                      # Markdown tables for PRs / reports
+```
+
+**Canonical token definitions:**
+- `in` / `prompt`: total input tokens (`fresh + cache_read + cache_write`).
+- `fresh` / `fresh_input`: uncached input tokens (`max(0, prompt - cache_read - cache_write)`).
+- `cr` / `cache_read` and `cw` / `cache_write`: prompt tokens read from or written to the prompt cache (`hit` = `cache_read / prompt`).
+- `out` / `output`: total output tokens, **which includes `reas` / `reasoning`** ("of which" reasoning; never add reasoning on top of output).
+- `ctx: [first, last, peak]`: first, last, and peak per-call prompt tokens across per-call LLM spans.
+- `cost_source: "phoenix"`: spans carried no `llm.cost.total`, so cost came from Phoenix's server-side `costSummary` via read-only `GET /graphql`. Unpriced models stay `null` rather than `$0.0000`.
+- Legacy single-summary-LLM-span turns are marked `recorded: "summary"` with `est_calls` (and never treated as a single call's context); turns with no LLM spans are marked `recorded: "none"`.
+
 ## Rationalization Table & Traps
 
 | Temptation / Rationalization | Why It Fails | What To Do Instead |
@@ -289,7 +315,8 @@ Read it like this:
 | "I can query Phoenix REST API directly with curl." | Raw Phoenix span tables contain unaggregated low-level OTel JSON requiring complex session stitching. | Let `buzz-trace` aggregate spans, compute DAGs, and format metrics. For the whole text of a tool's request or response, use `buzz-trace transcript`: it reads the same spans. |
 | "Command failed because project was not found." | A named `--project` that does not exist, or one the thread is not in. | Read `tried`: it lists the projects Phoenix has. Drop `--project` and buzz-trace finds the thread's project. |
 | "`CONTEXT_GROWTH` means the conversation got long." | Read its message: if most of the growth is "re-sent with every prompt", the agent's harness repeats a static block in each message, whatever the conversation says. | Check the prompt the agent's harness builds, not the thread. |
-| "`tokens` is 170k, so the context is nearly full." | `tokens` is summed over the turn's model calls; 3 calls of 57k read as 170k. | Read `ctx`. TOKEN_BLOAT and TOKEN_INFLATION already judge per call. |
+| "`tokens` is 170k, so the context is nearly full." | `tokens` is summed over the turn's model calls; 8 calls growing from 19.7k to 33k sum to 218k. | Read `ctx` (exact peak per-call prompt when `model_calls_source: "spans"`, or estimated average for legacy summary turns), or run `buzz-trace calls <id> --compact --json --flat` for the full per-call curve. `TOKEN_BLOAT`, `TOKEN_INFLATION`, and `CONTEXT_GROWTH` already judge per call. |
+| "I need per-call token counts, so I'll run `transcript --verbose`." | `transcript --verbose` dumps full prompts and every tool's request and response (~10k+ tokens for one turn) and may contain secrets. | Use `buzz-trace calls <id> --compact --json --flat` (~460 tokens for 8 calls; numeric telemetry only, with fresh input, cache read/write, reasoning, and session totals). |
 | "`NOT_FOUND`, so the thread never ran." | It only says the places searched had nothing (a wrong `--endpoint`, a `--project` the thread is not in, spans not exported yet). | Read `tried`; check `PHOENIX_URL` and drop `--project`. |
 | "`edge: inferred`, so the thread is unreliable." | It is only a link Phoenix cannot prove: no span records the id of the message the turn replies to. | Treat it as a deduction. The agent's runtime must record `nostr.posted_event_id` to make it exact. |
 | "`edge: ambiguous` has no parent, so the turn is unrelated." | Several turns could have posted the parent message and buzz-trace will not pick one. | Use `candidates`; do not choose between them. |

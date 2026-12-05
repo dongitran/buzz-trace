@@ -106,6 +106,29 @@ describe("the transcript in a terminal", () => {
     expect(text()).not.toContain("model call 2 · deepseek-flash");
   });
 
+  it("includes cache write, reasoning, and fresh input tokens on verbose model steps", () => {
+    const spans = fxTurnSpans(turn());
+    const llm = spans.find((s) => s.spanKind === "LLM")!;
+    llm.attributes["llm.token_count.prompt"] = 52039;
+    llm.attributes["llm.token_count.prompt_details.cache_read"] = 51831;
+    llm.attributes["llm.token_count.prompt_details.cache_write"] = 206;
+    llm.attributes["llm.token_count.completion"] = 733;
+    llm.attributes["llm.token_count.completion_details.reasoning"] = 398;
+    const t = transcriptOf(spans, { verbose: true });
+    expect(plain.terminal(t, { verbose: true })).toContain("(cache 51,831 read, 206 write) (reasoning 398)");
+    expect(plain.markdown(t, { verbose: true })).toContain("(cache 51,831 read, 206 write) (reasoning 398)");
+    const json = JSON.parse(plain.json(t));
+    const modelStep = json.turns[0].steps.find((s: { type: string }) => s.type === "model");
+    expect(modelStep).toMatchObject({
+      prompt_tokens: 52039,
+      fresh_input_tokens: 2,
+      cache_read_tokens: 51831,
+      cache_write_tokens: 206,
+      completion_tokens: 733,
+      reasoning_tokens: 398,
+    });
+  });
+
   it("writes no escape codes without colours, and some with them", () => {
     expect(text()).toContain("meeting_join");
     expect(text()).not.toContain("\u001b[");

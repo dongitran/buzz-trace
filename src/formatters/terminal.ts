@@ -81,7 +81,8 @@ export class TerminalRenderer {
     );
     const cost = formatCost(t.totalCostUsd);
     if (cost) {
-      lines.push(`  ${this.bold("Total Cost  :")} ${this.yellow(cost)}`);
+      const costNote = t.costSource === "phoenix" ? " (Phoenix)" : t.costSource === "mixed" ? " (span + Phoenix)" : "";
+      lines.push(`  ${this.bold("Total Cost  :")} ${this.yellow(cost)}${costNote}`);
     }
     const cacheRead = t.turns.reduce((acc, turn) => acc + (turn.cacheReadTokens ?? 0), 0);
     const cacheWrite = t.turns.reduce((acc, turn) => acc + (turn.cacheWriteTokens ?? 0), 0);
@@ -168,9 +169,25 @@ export class TerminalRenderer {
       }
       lines.push(`  ${this.dim("│")}  ${this.bold("Model    :")} ${this.magenta(turn.modelName)}`);
       if (turn.contextPerCall && turn.modelCalls) {
-        lines.push(
-          `  ${this.dim("│")}  ${this.bold("Context  :")} ~${turn.contextPerCall.toLocaleString()} per call × ~${turn.modelCalls} calls`,
-        );
+        if (turn.modelCallsSource === "spans") {
+          const series = turn.callPromptTokens ?? [];
+          if (series.length > 1) {
+            const first = series[0];
+            const last = series[series.length - 1];
+            const peakNote = turn.contextPerCall > last ? ` (peak ${turn.contextPerCall.toLocaleString()})` : "";
+            lines.push(
+              `  ${this.dim("│")}  ${this.bold("Context  :")} ${first.toLocaleString()} → ${last.toLocaleString()}${peakNote} across ${turn.modelCalls} calls`,
+            );
+          } else {
+            lines.push(
+              `  ${this.dim("│")}  ${this.bold("Context  :")} ${turn.contextPerCall.toLocaleString()} (${turn.modelCalls} call${turn.modelCalls === 1 ? "" : "s"})`,
+            );
+          }
+        } else {
+          lines.push(
+            `  ${this.dim("│")}  ${this.bold("Context  :")} ~${turn.contextPerCall.toLocaleString()} per call × ~${turn.modelCalls} calls`,
+          );
+        }
       }
 
       if (turn.promptPreview) {

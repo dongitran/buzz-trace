@@ -246,6 +246,12 @@ export interface PostRecord {
   eventIdSource?: PostedIdSource;
 }
 
+/** Where a turn's model call count and per-call context came from: real per-call LLM spans, or the tool-window heuristic. */
+export type ModelCallsSource = "spans" | "estimated";
+
+/** Where a turn's or thread's USD cost came from: span attributes (`llm.cost.total`), Phoenix GraphQL `costSummary`, or both. */
+export type CostSource = "span" | "phoenix" | "mixed";
+
 export interface AgentTurn {
   turnIndex: number;
   traceId: string;
@@ -303,19 +309,30 @@ export interface AgentTurn {
   reasoningTokens: number;
   totalTokens: number;
   /**
-   * Model calls the turn made, estimated as one more than its steps of tools (tools that ran together are one step).
-   * A turn's prompt tokens are summed over all of its calls; this is what they are divided by.
+   * Model calls the turn made: exact count from per-call LLM spans when the runtime writes them, else estimated as one more
+   * than its steps of tools (tools that ran together are one step).
    */
   modelCalls?: number;
-  /** Prompt tokens of one model call, estimated: the turn's prompt tokens over `modelCalls`. */
+  /** Whether `modelCalls` and `contextPerCall` come from real per-call LLM spans (`spans`) or the tool-window heuristic (`estimated`). */
+  modelCallsSource?: ModelCallsSource;
+  /** Per-call prompt token counts in call order, present when the runtime wrote per-call LLM spans. */
+  callPromptTokens?: number[];
+  /**
+   * Prompt tokens of one model call: the peak (`max`) prompt across calls when measured from per-call LLM spans, or the
+   * estimated average (`promptTokens / modelCalls`) when no per-call LLM spans exist.
+   */
   contextPerCall?: number;
   /** Tokens of the text that started the turn (its root span's input): what the next round adds to the history. */
   inputTextTokens?: number;
   /** Prompt tokens served from / written to the model's prompt cache (`llm.token_count.prompt_details.*`). */
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
-  /** The turn's model cost in USD (`llm.cost.total`), counted once. */
+  /** The turn's model cost in USD (`llm.cost.total`, or Phoenix GraphQL `costSummary` when absent), counted once. */
   costUsd?: number;
+  /** Where `costUsd` came from: span attributes (`span`) or Phoenix's server-side computation (`phoenix`). */
+  costSource?: "span" | "phoenix";
+  /** Per-span USD costs from Phoenix GraphQL `costSummary`, keyed by span id, when populated as a fallback. */
+  spanCosts?: Record<string, number>;
   statusCode: string;
   statusMessage?: string | null;
   promptPreview: string;
@@ -346,6 +363,8 @@ export interface ThreadTelemetryJSON {
   total_duration_ms: number;
   /** Model cost of the whole thread in USD, each turn counted once (null when no turn reported one). */
   total_cost_usd?: number | null;
+  /** Present when thread cost includes Phoenix's server-side `costSummary` calculation (`phoenix` or `mixed`). */
+  cost_source?: CostSource;
   start_time: string | null;
   end_time: string | null;
   status: string;
@@ -435,10 +454,16 @@ export interface ThreadTelemetryJSON {
       cache_read?: number;
       cache_write?: number;
     };
-    /** Estimated model calls of the turn and the prompt tokens of one call (see AgentTurn.modelCalls). */
+    /** Model calls of the turn and the prompt tokens of one call (see AgentTurn.modelCalls). */
     model_calls?: number;
+    /** Whether `model_calls` and `context_per_call` came from per-call LLM spans (`spans`) or the tool heuristic (`estimated`). */
+    model_calls_source?: ModelCallsSource;
+    /** Per-call prompt token series in call order when measured from per-call LLM spans. */
+    call_prompt_tokens?: number[];
     context_per_call?: number | null;
     cost_usd?: number | null;
+    /** Present when `cost_usd` came from Phoenix GraphQL `costSummary` rather than a span attribute. */
+    cost_source?: "phoenix";
     /** What the turn posted to the thread, in order. */
     posted?: string[];
     prompt_preview: string;
@@ -470,6 +495,8 @@ export class ThreadTelemetry {
   totalDurationMs: number;
   /** Model cost of the whole thread in USD; null when no turn reported one. */
   totalCostUsd: number | null;
+  /** Where `totalCostUsd` came from (`span`, `phoenix`, or `mixed`); absent when uncosted. */
+  costSource?: CostSource;
   startTime?: Date;
   endTime?: Date;
   status: string;
@@ -497,6 +524,7 @@ export class ThreadTelemetry {
     this.totalCompletionTokens = init.totalCompletionTokens || 0;
     this.totalDurationMs = init.totalDurationMs || 0;
     this.totalCostUsd = init.totalCostUsd ?? null;
+    this.costSource = init.costSource;
     this.startTime = init.startTime;
     this.endTime = init.endTime;
     this.status = init.status || "OK";
@@ -526,6 +554,7 @@ export class ThreadTelemetry {
       total_completion_tokens: this.totalCompletionTokens,
       total_duration_ms: Number(this.totalDurationMs.toFixed(2)),
       total_cost_usd: this.totalCostUsd,
+      ...(this.costSource === "phoenix" || this.costSource === "mixed" ? { cost_source: this.costSource } : {}),
       start_time: this.startTime ? this.startTime.toISOString() : null,
       end_time: this.endTime ? this.endTime.toISOString() : null,
       status: this.status,
@@ -620,8 +649,11 @@ export class ThreadTelemetry {
           ...(t.cacheWriteTokens ? { cache_write: t.cacheWriteTokens } : {}),
         },
         model_calls: t.modelCalls ?? 1,
+        ...(t.modelCallsSource ? { model_calls_source: t.modelCallsSource } : {}),
+        ...(t.callPromptTokens && t.callPromptTokens.length > 0 ? { call_prompt_tokens: t.callPromptTokens } : {}),
         context_per_call: t.contextPerCall ?? null,
         cost_usd: t.costUsd ?? null,
+        ...(t.costSource === "phoenix" ? { cost_source: "phoenix" as const } : {}),
         posted: t.postedTexts && t.postedTexts.length > 0 ? t.postedTexts : [],
         prompt_preview: t.promptPreview,
         response_preview: t.responsePreview,

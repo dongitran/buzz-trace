@@ -86,6 +86,8 @@ export class ThreadQueryEngine {
 
     const costed = filteredTurns.filter((t) => t.costUsd !== undefined);
     const filteredCost = costed.length > 0 ? costed.reduce((acc, t) => acc + (t.costUsd ?? 0), 0) : null;
+    const costSources = new Set(costed.map((t) => t.costSource ?? "span"));
+    const filteredCostSource = costSources.size === 0 ? undefined : costSources.size === 1 ? [...costSources][0] : ("mixed" as const);
 
     return new ThreadTelemetry({
       threadId: telemetry.threadId,
@@ -101,6 +103,7 @@ export class ThreadQueryEngine {
       totalCompletionTokens: filteredTurns.reduce((acc, t) => acc + t.completionTokens, 0),
       totalDurationMs: filteredTurns.reduce((acc, t) => acc + t.durationMs, 0),
       totalCostUsd: filteredCost,
+      costSource: filteredCostSource,
       source: telemetry.source,
       sourcesTried: telemetry.sourcesTried,
       steeringRecorded: telemetry.steeringRecorded,

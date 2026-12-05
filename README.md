@@ -24,9 +24,10 @@
   * Cycle guard in `assignBranches` eliminates stack overflow recursion on cyclic trace graphs.
   * Robust topological sorting with microsecond tie-breaking across concurrent multi-agent turns.
   * **Honest edges**: agents started by one message are siblings. `REPLY_TO` is exact (the message started a turn, was taken into one, or a reply span recorded it). `INFERRED` names a turn only when it is the one turn that could have posted the parent message. `AMBIGUOUS` lists the candidates and picks none.
+* **Per-call LLM view across a whole session**: `buzz-trace calls <thread_id>` follows every LLM call across every turn from start to end with model, duration, fresh (uncached) input, cache read, cache write, output, reasoning (of which), total tokens, tools asked, per-turn subtotals, session cache hit rate, context growth first-to-last/peak, and cost — in terminal table, Markdown, full JSON, and token-budgeted compact JSON.
 * **The whole conversation, nothing cut**: `buzz-trace transcript` gives every request and response of a thread, whole and in the order they ran, including what each tool *returned* (`inspect` and `query` keep 80 characters of a tool's input and never read its output). `--dialogue` gives only who said what: the messages that started each turn, what the agent posted, and, in a huddle, what people said and what the agent said back, with each time it was cut off.
 * **Buzz-aware turns**: reads the Buzz envelope in the prompt (who asked what, parent, root) and the text each turn *posted*, so previews show the question and the answer, not metadata.
-* **Cost & context per call**: cost and cache use per turn and thread; a turn's prompt tokens are summed over its model calls, so buzz-trace estimates the context of *one* call (tool steps + 1) and warns on `CONTEXT_GROWTH` round after round.
+* **Cost & exact context per call**: when a runtime writes one LLM span per model call, `model_calls` and `context_per_call` (peak prompt across calls, with the full `call_prompt_tokens` series) come straight from those spans; the tool-window heuristic (`tool steps + 1`) is kept only for legacy single-summary or zero-LLM-span turns. When spans carry no `llm.cost.total`, buzz-trace reads Phoenix's server-side cost over read-only `GET /graphql` (`costSummary`, labelled `(Phoenix)` / `cost_source: "phoenix"`).
 * **Automated Diagnostic Intelligence**:
   * Detects `context canceled` premature turn terminations.
   * Flags **`INVALID_DURATION`** anomalies from monotonic clock jumps, with automatic non-negative duration clamping.
@@ -74,7 +75,7 @@ buzz-trace ──────┤
 * A sign-in lasts ten minutes on a default Phoenix (its refresh token, a week), and a Phoenix may rate-limit sign-ins (buzz-trace says so on a 429): for repeated runs use an API key, which needs none.
 * Without credentials a Phoenix that wants them answers 401: buzz-trace stops with exit code 2 and says what to set. It never reports that as `NOT_FOUND`.
 
-**What a thread costs.** Two requests when the project is named (the spans that carry the session id, then every span of those traces, since a steer record need not carry it); four when buzz-trace finds the project first; and one more per 50 reply calls whose span records no posted id, for their [span annotations](#completing-an-old-trace-span-annotations) (none when there is no such call). Pages are read to the end (`next_cursor`) and ordered by start time. The same data through the Phoenix CLI would be one process per call (`px session get <root>` names the traces and holds no spans; `px span list --trace-id <id>` per trace; about a second to start each, 18 s and 313 MB the first time through `npx`), with no email and password login: so buzz-trace calls the REST API itself. `px` is a good way to look at the same data by hand, and `px api graphql` (or Phoenix's own `/graphql`) answers a whole session, its traces, spans and events in one request.
+**What a thread costs.** Two requests when the project is named (the spans that carry the session id, then every span of those traces, since a steer record need not carry it); four when buzz-trace finds the project first; one more per 50 reply calls whose span records no posted id, for their [span annotations](#completing-an-old-trace-span-annotations) (none when there is no such call); and, on cost-displaying commands (`inspect`, `query`, `analyze`, `calls`, `watch`), one read-only `GET /graphql` request for Phoenix's `costSummary` when token-bearing turns carry no `llm.cost.total` (none when every turn already records its cost, or for `transcript`, `diff`, `context`). Pages are read to the end (`next_cursor`) and ordered by start time. The same data through the Phoenix CLI would be one process per call (`px session get <root>` names the traces and holds no spans; `px span list --trace-id <id>` per trace; about a second to start each, 18 s and 313 MB the first time through `npx`), with no email and password login: so buzz-trace calls the REST API itself. `px` is a good way to look at the same data by hand, and `px api graphql` (or Phoenix's own `/graphql`) answers a whole session, its traces, spans and events in one request.
 
 ---
 
@@ -209,6 +210,39 @@ The transcript says so, in words, and never fills a gap:
 
 #### Reading it safely
 The transcript prints what tools and web pages returned, whole. Phoenix is not a vault: whatever a tool printed (a token, a password) is in it, so treat the output as sensitive. Control characters (an escape sequence that clears the screen or sets the window title) are shown as `\x1b` in the terminal and Markdown forms instead of being sent to your terminal; `--json` keeps the exact text. The output is not token-budgeted: for an LLM, narrow it first (`--dialogue`, `--turn`, `--tool`, `--last`).
+
+### 11. Per-Call LLM Token & Cache View Across a Session (`buzz-trace calls`)
+Follow every model call of every turn from start to end without loading full prompts or tool outputs:
+
+```bash
+# Terminal table of every LLM call, per-turn subtotals, and session totals
+buzz-trace calls f8cf7903...
+
+# Compact single-line JSON for LLM agents (~80 tokens + ~45-50 tokens per call)
+buzz-trace calls f8cf7903... --compact --json --flat
+
+# Narrow by turn, tail, or agent; export Markdown or full JSON
+buzz-trace calls f8cf7903... --turn 2 --markdown
+buzz-trace calls f8cf7903... --last 1 --agent canary --json
+```
+
+#### Canonical token definitions
+Defined once across every runtime that writes OpenInference `llm.token_count.*` (with fallback to OpenTelemetry `gen_ai.usage.*`):
+
+| Column / Field | Definition | Attributes read |
+| :--- | :--- | :--- |
+| **Input** (`prompt`) | Total input tokens fed to the model (`Fresh + Cache Read + Cache Write`) | `llm.token_count.prompt`, else `gen_ai.usage.input_tokens` |
+| **Fresh** (`fresh_input`) | Uncached input tokens: `max(0, Input - Cache Read - Cache Write)` | Derived |
+| **Cache Read** (`cache_read`) | Prompt tokens served from the provider's prompt cache | `llm.token_count.prompt_details.cache_read`, else `gen_ai.usage.cache_read.input_tokens` |
+| **Cache Write** (`cache_write`) | Prompt tokens written to the provider's prompt cache (e.g. cache creation) | `llm.token_count.prompt_details.cache_write`, else `gen_ai.usage.cache_write.input_tokens` |
+| **Output** (`output`) | Total output tokens generated by the model (**includes Reasoning**) | `llm.token_count.completion`, else `gen_ai.usage.output_tokens` |
+| **Reasoning** (`reasoning`) | Reasoning / thinking tokens ("of which" inside Output; never added on top of Output) | `llm.token_count.completion_details.reasoning` |
+| **Total** (`total`) | Total tokens for the call | `llm.token_count.total` when `> 0`, else `Input + Output` |
+| **Cache Hit Rate** (`cache_hit_rate`) | Fraction of input served from cache: `Cache Read / Input` (`null` when `Input == 0`) | Derived |
+
+* **Legacy summary-span and zero-LLM-span turns**: a runtime that emits one turn-wide summary LLM span wrapping its tool executions is labelled `summary (~N calls est.)` (`calls_recorded: "summary"`) and is never treated as a single call's context window; a turn with no LLM spans (`calls_recorded: "none"`) prints cleanly with zero errors.
+* **Cost fallback**: when spans carry no `llm.cost.total`, buzz-trace reads Phoenix's server-side `costSummary` via read-only `GET /graphql` using the same credentials (no writes, no extra credentials), and labels the provenance `(Phoenix)` / `cost_source: "phoenix"`. Models unpriced in Phoenix (`cost == 0` with `tokens > 0`) stay uncosted (`null`) rather than reporting `$0.0000`.
+* **Safe and compact**: `calls` reads only numeric telemetry, model names, durations, and requested tool names — never prompt text or tool outputs. `--compact --json --flat` stays around ~80 tokens plus ~45–50 tokens per call (~460 tokens for an 8-call session, ~680 for a 3-turn 9-call session). For very long sessions, narrow with `--turn`, `--last`, or `--agent`. `--dialogue`, `--tool`, `--tool-input`, and `--failures` are refused before Phoenix is queried.
 
 ---
 
@@ -357,6 +391,24 @@ Compact output (`--compact --json`) adds, only when they apply: `parent_msg` and
 
 ---
 
+## 🧾 Calls & Context JSON (0.6)
+
+`buzz-trace calls <thread_id> --json` (full) and `--compact --json --flat` (budgeted for LLM agents).
+
+| Field | Meaning |
+| :--- | :--- |
+| `view` | `"calls"` (full JSON) |
+| `cost_source` | `"phoenix"` or `"mixed"` when cost includes Phoenix GraphQL `costSummary` (absent when all costs come from `llm.cost.total`) |
+| `totals` | `{ calls, prompt, fresh_input, cache_read, cache_write, cache_hit_rate, output, reasoning, total, duration_ms, context_first, context_last, context_peak, context_delta, context_factor, cost_usd }` |
+| `turns[].calls_recorded` | `"per_call"` (one span per model call), `"summary"` (one legacy turn-summary span wrapping tools), or `"none"` (no LLM spans) |
+| `turns[].calls[]` | `{ call_index, span_id, model, start_time, end_time, duration_ms, prompt, fresh_input, cache_read, cache_write, cache_hit_rate, output, reasoning, total, cost_usd, asked }` |
+
+Compact `calls` JSON (`--compact --json --flat`) uses short keys (`in`, `fresh`, `cr`, `cw`, `hit`, `out`, `reas`, `tok`, `ctx: [first, last, peak]`, `cost_usd`, `asked` with consecutive duplicates collapsed as `tool×N`).
+
+`inspect --json` / `query --json` also add (non-breaking): `turns[].model_calls_source` (`"spans"` | `"estimated"`), `turns[].call_prompt_tokens` (the per-call prompt series when measured from per-call spans), and `cost_source` (`"phoenix"` | `"mixed"`). `transcript --verbose --json` adds `fresh_input_tokens`, `cache_write_tokens`, and `reasoning_tokens` to each `model` step.
+
+---
+
 ## ⚙️ Configuration & Environment Variables
 
 | Variable | CLI Flag | Default | Description |
@@ -387,6 +439,7 @@ Compact output (`--compact --json`) adds, only when they apply: `parent_msg` and
  │ • POST /auth/login, /auth/refresh   (email + password)        │
  │ • GET /v1/sessions/{id}             (which project holds it)  │
  │ • GET /v1/projects/{p}/spans        (attributes, events)      │
+ │ • GET /graphql                      (costSummary fallback)    │
  └───────────────────────────────┬───────────────────────────────┘
                                  ▼
  ┌───────────────────────────────────────────────────────────────┐
@@ -395,6 +448,7 @@ Compact output (`--compact --json`) adds, only when they apply: `parent_msg` and
  │  • One turn per trace; chronological multi-agent sequence     │
  │  • Posted ids, steered messages, parent message per turn      │
  │  • Candidates when the poster was not recorded                │
+ │  • Calls: per-call tokens, cache, reasoning & context growth  │
  │  • Transcript: whole request/response per step, dialogue      │
  │  • Evaluates anomaly rules (cancellations, loops, bloat)      │
  └───────────────────────────────┬───────────────────────────────┘

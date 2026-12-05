@@ -61,7 +61,10 @@ export class JsonRenderer {
           ? { tried: telemetry.sourcesTried }
           : {}),
         ...(telemetry.totalCostUsd !== null && telemetry.totalCostUsd !== undefined
-          ? { cost_usd: Number(telemetry.totalCostUsd.toFixed(4)) }
+          ? {
+              cost_usd: Number(telemetry.totalCostUsd.toFixed(4)),
+              ...(telemetry.costSource === "phoenix" || telemetry.costSource === "mixed" ? { cost_source: telemetry.costSource } : {}),
+            }
           : {}),
         // Without a `steer` record anywhere, a message that arrived while a turn ran would not show: say so once.
         ...(telemetry.turns.length > 0 && !telemetry.steeringRecorded ? { steering: "not_recorded" } : {}),

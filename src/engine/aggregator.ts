@@ -39,6 +39,7 @@ import {
 } from "../contract.js";
 import { extractSemanticToolInput } from "../formatters/compact-fmt.js";
 import { type BuzzEnvelope, parseBuzzEnvelope } from "./envelope.js";
+import { classifyTurnLlmSpans, extractLlmSpanMetrics, isLlmSpan, spanModelName } from "./llm-spans.js";
 import { countTokens } from "../tokenizer.js";
 
 const PREVIEW_CHARS = 120;
@@ -578,6 +579,8 @@ export class ThreadAggregator {
     const totalDurationMs = turns.reduce((acc, t) => acc + t.durationMs, 0);
     const costed = turns.filter((t) => t.costUsd !== undefined);
     const totalCostUsd = costed.length > 0 ? costed.reduce((acc, t) => acc + (t.costUsd ?? 0), 0) : null;
+    const costSources = new Set(costed.map((t) => t.costSource ?? "span"));
+    const costSource = costSources.size === 0 ? undefined : costSources.size === 1 ? [...costSources][0] : ("mixed" as const);
 
     const threadStart = turns.length > 0 ? turns[0].startTime : undefined;
     const threadEnd = turns.length > 0 ? turns[turns.length - 1].endTime : undefined;
@@ -617,6 +620,7 @@ export class ThreadAggregator {
       totalCompletionTokens,
       totalDurationMs,
       totalCostUsd,
+      costSource,
       startTime: threadStart,
       endTime: threadEnd,
       status: overallStatus,
@@ -690,11 +694,7 @@ export class ThreadAggregator {
 
     let modelName = "unknown-model";
     if (rootSpan) {
-      const rootModel =
-        (rootSpan.attributes["llm.model_name"] as string) ||
-        (rootSpan.attributes["llm.model"] as string) ||
-        (rootSpan.attributes["gen_ai.request.model"] as string) ||
-        (rootSpan.attributes["model"] as string);
+      const rootModel = spanModelName(rootSpan.attributes);
       if (rootModel) {
         modelName = rootModel;
       }
@@ -706,11 +706,14 @@ export class ThreadAggregator {
     let totalTokens = 0;
     let cacheReadTokens = 0;
     let cacheWriteTokens = 0;
-    // Cost: the fork writes the turn's cost on the root span and again on its LLM span, so count it once — the root's
+    // Cost: some runtimes write the turn's cost on the root span and again on its LLM span, so count it once — the root's
     // when it has one, else the sum over LLM spans.
     const rootCost = rootSpan ? numeric(rootSpan.attributes["llm.cost.total"]) : undefined;
     let llmCost = 0;
     let sawLlmCost = false;
+    const explicitLlmSpans = spans.filter(isLlmSpan);
+    const hasExplicitLlmSpans = explicitLlmSpans.length > 0;
+    const llmMetrics: ReturnType<typeof extractLlmSpanMetrics>[] = [];
 
     let promptPreview = envelope?.content ? preview(envelope.content) : "";
     let responsePreview = "";
@@ -748,30 +751,27 @@ export class ThreadAggregator {
         continue;
       }
 
-      // Check for LLM span
-      const detectedModel =
-        (attrs["llm.model_name"] as string) ||
-        (attrs["llm.model"] as string) ||
-        (attrs["gen_ai.request.model"] as string) ||
-        (attrs["model"] as string);
+      // Check for LLM span. When explicit LLM spans exist in the trace, read tokens only from them so that a root
+      // `agent_turn` span carrying a turn-level summary alongside child LLM spans is never double-counted.
+      const detectedModel = spanModelName(attrs);
+      const explicitLlm = isLlmSpan(span);
 
-      if (
-        span.name.startsWith("llm:") ||
-        span.spanKind === "LLM" ||
-        detectedModel !== undefined
-      ) {
+      if (explicitLlm || (!hasExplicitLlmSpans && detectedModel !== undefined)) {
         if (detectedModel) {
           modelName = detectedModel;
         }
-        promptTokens += Number(attrs["llm.token_count.prompt"] || 0);
-        completionTokens += Number(attrs["llm.token_count.completion"] || 0);
-        reasoningTokens += Number(attrs["llm.token_count.completion_details.reasoning"] || 0);
-        totalTokens += Number(attrs["llm.token_count.total"] || 0);
-        cacheReadTokens += Number(attrs["llm.token_count.prompt_details.cache_read"] || 0);
-        cacheWriteTokens += Number(attrs["llm.token_count.prompt_details.cache_write"] || 0);
-        const spanCost = numeric(attrs["llm.cost.total"]);
-        if (spanCost !== undefined) {
-          llmCost += spanCost;
+        const metrics = extractLlmSpanMetrics(span, llmMetrics.length + 1);
+        if (explicitLlm) {
+          llmMetrics.push(metrics);
+        }
+        promptTokens += metrics.promptTokens;
+        completionTokens += metrics.completionTokens;
+        reasoningTokens += metrics.reasoningTokens;
+        totalTokens += metrics.totalTokens;
+        cacheReadTokens += metrics.cacheReadTokens;
+        cacheWriteTokens += metrics.cacheWriteTokens;
+        if (metrics.costUsd !== undefined) {
+          llmCost += metrics.costUsd;
           sawLlmCost = true;
         }
       }
@@ -850,7 +850,20 @@ export class ThreadAggregator {
       }
     }
 
-    const modelCalls = countModelCalls(toolWindows);
+    const callsRecorded = classifyTurnLlmSpans(explicitLlmSpans, toolWindows, tools.length);
+    const measuredFromSpans = callsRecorded === "per_call";
+    const modelCalls = measuredFromSpans ? llmMetrics.length : countModelCalls(toolWindows);
+    const modelCallsSource = measuredFromSpans ? ("spans" as const) : ("estimated" as const);
+    const callPromptTokens = measuredFromSpans ? llmMetrics.map((m) => m.promptTokens) : undefined;
+    const peakPrompt = callPromptTokens && callPromptTokens.length > 0 ? Math.max(...callPromptTokens) : 0;
+    const contextPerCall = measuredFromSpans
+      ? peakPrompt > 0
+        ? peakPrompt
+        : undefined
+      : promptTokens > 0
+        ? Math.round(promptTokens / modelCalls)
+        : undefined;
+    const resolvedCost = rootCost ?? (sawLlmCost ? llmCost : undefined);
     const annotatedEventIds = postedEventIds.filter((id) => idSources.get(id) === "annotation");
 
     // The recorded steered messages: one message once (a span wins over an event), and never the one that started the turn.
@@ -900,11 +913,14 @@ export class ThreadAggregator {
       reasoningTokens,
       totalTokens,
       modelCalls,
-      contextPerCall: promptTokens > 0 ? Math.round(promptTokens / modelCalls) : undefined,
+      modelCallsSource,
+      ...(callPromptTokens ? { callPromptTokens } : {}),
+      contextPerCall,
       inputTextTokens: typeof rootSpan?.attributes["input.value"] === "string" ? countTokens(rootSpan.attributes["input.value"] as string) : 0,
       cacheReadTokens,
       cacheWriteTokens,
-      costUsd: rootCost ?? (sawLlmCost ? llmCost : undefined),
+      costUsd: resolvedCost,
+      ...(resolvedCost !== undefined ? { costSource: "span" as const } : {}),
       statusCode: turnStatus,
       statusMessage: turnMsg,
       promptPreview,
