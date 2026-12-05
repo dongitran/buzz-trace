@@ -86,6 +86,23 @@ describe("what the docs and the code say about sources", () => {
     expect(changelog.slice(start, changelog.indexOf("## [", start + 5))).toContain("span annotation");
   });
 
+  it("README, SKILL.md, and CHANGELOG document the 0.6.0 calls command, canonical token definitions, and Phoenix cost fallback", () => {
+    const readme = read("README.md");
+    const skill = read("skills/buzz-trace/SKILL.md");
+    const changelog = read("CHANGELOG.md");
+    for (const part of ["buzz-trace calls", "fresh_input", "cache_read", "cache_write", "reasoning", "model_calls_source", "cost_source", "GET /graphql"]) {
+      expect(readme, `README mentions ${part}`).toContain(part);
+    }
+    for (const part of ["buzz-trace calls", "model_calls_source", "call_prompt_tokens", "cost_source", "GET /graphql", "fresh_input", "cache_write"]) {
+      expect(skill, `SKILL.md mentions ${part}`).toContain(part);
+    }
+    const start = changelog.indexOf("## [0.6.0]");
+    expect(start).toBeGreaterThan(-1);
+    const entry = changelog.slice(start, changelog.indexOf("## [", start + 5));
+    expect(entry).toContain("buzz-trace calls");
+    expect(entry).toContain("costSummary");
+  });
+
   it("no source file reads a database or a relay: Phoenix's server is the only source", () => {
     const walk = (dir: string): string[] =>
       fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));

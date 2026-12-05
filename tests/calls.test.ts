@@ -412,6 +412,7 @@ describe("CallsRenderer", () => {
     );
     expect(plain.terminal(legacy)).toContain("summary");
     expect(plain.terminal(legacy)).toContain("~3 calls est.");
+    expect(plain.terminal(legacy)).toContain("1 LLM span (~3 calls est.)");
     expect(plain.markdown(legacy)).toContain("~3 calls est.");
 
     const none = reportOf(buildTurnSpans({ trace: "tr-none", event: ROOT, agent: "empty", start: 0, end: 2, calls: [] }));

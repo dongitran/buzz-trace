@@ -18,7 +18,7 @@ import { ThreadTelemetry } from "./models.js";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json") as { version: string };
-const VERSION = pkg.version || "0.4.0";
+const VERSION = pkg.version || "0.6.0";
 
 const HELP_TEXT = `
 buzz-trace ${VERSION}

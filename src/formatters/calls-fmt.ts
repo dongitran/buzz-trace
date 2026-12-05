@@ -145,8 +145,13 @@ export class CallsRenderer {
 
     lines.push(this.bold("-".repeat(80)));
     lines.push(`  ${this.bold("SESSION TOTALS")}`);
+    const hasSummary = r.turns.some((t) => t.callsRecorded === "summary");
+    const estTotal = r.turns.reduce((acc, t) => acc + (t.callsRecorded === "per_call" ? t.calls.length : t.callsRecorded === "summary" ? t.estimatedCalls : 0), 0);
+    const callsLabel = hasSummary
+      ? `${r.totals.calls} LLM span${r.totals.calls === 1 ? "" : "s"} (~${estTotal} calls est.)`
+      : `${r.totals.calls}`;
     lines.push(
-      `  ${this.bold("Calls   :")} ${r.totals.calls} across ${r.shownTurns} turn${r.shownTurns === 1 ? "" : "s"} (${fmtDur(r.totals.durationMs)} model time)`,
+      `  ${this.bold("Calls   :")} ${callsLabel} across ${r.shownTurns} turn${r.shownTurns === 1 ? "" : "s"} (${fmtDur(r.totals.durationMs)} model time)`,
     );
     lines.push(
       `  ${this.bold("Input   :")} ${fmtInt(r.totals.promptTokens)} total · ${fmtInt(r.totals.freshInputTokens)} fresh · ${fmtInt(r.totals.cacheReadTokens)} cache read (${fmtPct(r.totals.cacheHitRate)} hit) · ${fmtInt(r.totals.cacheWriteTokens)} cache write`,
