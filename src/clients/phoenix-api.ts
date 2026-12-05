@@ -52,6 +52,49 @@ export interface LocatedThread {
   spans: SpanNode[];
   searched: string[];
   note?: string;
+  /** Phoenix global node id for the session (`ProjectSession:<n>`), when `/v1/sessions/{id}` was already queried. */
+  sessionGlobalId?: string | null;
+}
+
+/** Server-side cost estimates computed by Phoenix at ingestion (`GET /graphql` `costSummary`). */
+export interface PhoenixSessionCosts {
+  sessionCostUsd: number | null;
+  traceCosts: Map<string, number>;
+  spanCosts: Map<string, number>;
+}
+
+interface GraphQLCostNode {
+  costSummary?: { total?: { cost?: number | null } | null } | null;
+  traces?: {
+    edges?: Array<{
+      node?: {
+        traceId?: string;
+        costSummary?: { total?: { cost?: number | null } | null } | null;
+        spans?: {
+          edges?: Array<{
+            node?: {
+              spanId?: string;
+              spanKind?: string;
+              costSummary?: { total?: { cost?: number | null } | null } | null;
+            } | null;
+          }>;
+        } | null;
+      } | null;
+    }>;
+  } | null;
+}
+
+interface GraphQLCostResponse {
+  data?: { node?: GraphQLCostNode | null } | null;
+  errors?: Array<{ message?: string }>;
+}
+
+const SESSION_COSTS_QUERY =
+  "query($id:ID!){node(id:$id){... on ProjectSession{costSummary{total{cost}}traces(first:100){edges{node{traceId costSummary{total{cost}}spans(first:500){edges{node{spanId spanKind costSummary{total{cost}}}}}}}}}}}";
+
+/** A positive finite cost from Phoenix's pricing engine; 0 means unpriced and is returned as null. */
+function positiveCost(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 type Params = Record<string, string | number | boolean | null | undefined | Array<string | number>>;
@@ -259,6 +302,65 @@ export class PhoenixClient {
     }
   }
 
+  /**
+   * Server-side cost estimates computed by Phoenix for a session, its traces, and its LLM spans, read via `GET /graphql`
+   * using the same credentials as the REST routes (read-only, no body). Returns null if the session cannot be resolved, if
+   * Phoenix does not expose GET GraphQL (400/404/405/422/501), or if GraphQL returns errors.
+   */
+  async getSessionCosts(sessionIdentifier: string, sessionGlobalId?: string | null): Promise<PhoenixSessionCosts | null> {
+    const gid = sessionGlobalId || (await this.getSession(sessionIdentifier))?.id || null;
+    if (!gid) {
+      return null;
+    }
+    let res: GraphQLCostResponse;
+    try {
+      res = await this.get<GraphQLCostResponse>("/graphql", {
+        query: SESSION_COSTS_QUERY,
+        variables: JSON.stringify({ id: gid }),
+      });
+    } catch (err) {
+      if (
+        err instanceof PhoenixAPIError &&
+        err.statusCode !== undefined &&
+        [400, 404, 405, 422, 501].includes(err.statusCode)
+      ) {
+        return null;
+      }
+      throw err;
+    }
+    if ((res.errors && res.errors.length > 0) || !res.data?.node) {
+      return null;
+    }
+    const node = res.data.node;
+    const traceCosts = new Map<string, number>();
+    const spanCosts = new Map<string, number>();
+    for (const traceEdge of node.traces?.edges ?? []) {
+      const trace = traceEdge?.node;
+      if (!trace?.traceId) {
+        continue;
+      }
+      const traceCost = positiveCost(trace.costSummary?.total?.cost);
+      if (traceCost !== null) {
+        traceCosts.set(trace.traceId, traceCost);
+      }
+      for (const spanEdge of trace.spans?.edges ?? []) {
+        const span = spanEdge?.node;
+        if (!span?.spanId || String(span.spanKind ?? "").toLowerCase() !== "llm") {
+          continue;
+        }
+        const spanCost = positiveCost(span.costSummary?.total?.cost);
+        if (spanCost !== null) {
+          spanCosts.set(span.spanId, spanCost);
+        }
+      }
+    }
+    return {
+      sessionCostUsd: positiveCost(node.costSummary?.total?.cost),
+      traceCosts,
+      spanCosts,
+    };
+  }
+
   async getSpansByAttribute(project: string, key: string, value: string): Promise<SpanNode[]> {
     // The value is JSON-parsed by Phoenix: quoting keeps an id of only digits a string.
     const spans = await this.pages<SpanNodeData>(`/v1/projects/${encodeURIComponent(project)}/spans`, {
@@ -377,10 +479,12 @@ export class PhoenixClient {
   async locateThread(threadId: string, projectHint: string | null = null): Promise<LocatedThread> {
     const id = threadId.trim();
     let names: string[];
+    let sessionGlobalId: string | null = null;
     if (projectHint) {
       names = [await this.projectName(projectHint)];
     } else {
       const session = await this.getSession(id);
+      sessionGlobalId = session?.id ?? null;
       names = session ? [await this.projectName(session.project_id)] : (await this.knownProjects()).map((p) => p.name);
     }
 
@@ -400,7 +504,7 @@ export class PhoenixClient {
       }
       if (spans.length > 0) {
         await this.attachPostedIdAnnotations(name, spans);
-        return { project: name, spans, searched };
+        return { project: name, spans, searched, ...(sessionGlobalId ? { sessionGlobalId } : {}) };
       }
     }
 

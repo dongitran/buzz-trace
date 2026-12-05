@@ -84,7 +84,11 @@ function clientFor(config: Config): PhoenixClient {
   return client;
 }
 
-export async function fetchThreadTelemetry(config: Config, threadId: string): Promise<ThreadTelemetry> {
+export async function fetchThreadTelemetry(
+  config: Config,
+  threadId: string,
+  options: { includeCost?: boolean } = {},
+): Promise<ThreadTelemetry> {
   const tried: string[] = [];
   let found;
   try {
@@ -102,6 +106,42 @@ export async function fetchThreadTelemetry(config: Config, threadId: string): Pr
   const telemetry = aggregator.aggregate(found.spans);
   telemetry.source = found.spans.length > 0 ? config.endpoint : null;
   telemetry.sourcesTried = tried;
+
+  // Fallback to Phoenix's server-side GraphQL costSummary when any token-bearing turn lacks a span-recorded cost.
+  const includeCost = options.includeCost ?? true;
+  if (includeCost && telemetry.turns.some((t) => t.costUsd === undefined && t.totalTokens > 0)) {
+    const costs = await clientFor(config).getSessionCosts(telemetry.sessionId || threadId, found.sessionGlobalId);
+    if (costs) {
+      for (const turn of telemetry.turns) {
+        if (turn.costUsd !== undefined || turn.totalTokens === 0) {
+          continue;
+        }
+        const turnSpanCosts: Record<string, number> = {};
+        let spanSum = 0;
+        let sawSpanCost = false;
+        for (const span of turn.spans) {
+          const spanCost = costs.spanCosts.get(span.spanId);
+          if (spanCost !== undefined) {
+            turnSpanCosts[span.spanId] = spanCost;
+            spanSum += spanCost;
+            sawSpanCost = true;
+          }
+        }
+        if (sawSpanCost) {
+          turn.spanCosts = turnSpanCosts;
+        }
+        const traceCost = costs.traceCosts.get(turn.traceId) ?? (sawSpanCost ? spanSum : undefined);
+        if (traceCost !== undefined) {
+          turn.costUsd = traceCost;
+          turn.costSource = "phoenix";
+        }
+      }
+      const costed = telemetry.turns.filter((t) => t.costUsd !== undefined);
+      telemetry.totalCostUsd = costed.length > 0 ? costed.reduce((acc, t) => acc + (t.costUsd ?? 0), 0) : null;
+      const sources = new Set(costed.map((t) => t.costSource ?? "span"));
+      telemetry.costSource = sources.size === 0 ? undefined : sources.size === 1 ? [...sources][0] : "mixed";
+    }
+  }
 
   // Set Phoenix Web UI deep links
   telemetry.phoenixUiUrl = config.uiEndpoint;
@@ -266,11 +306,11 @@ export async function runDiff(
   }
 
   // Fetch telemetry for spec1
-  const telemetryA = await fetchThreadTelemetry(config, spec1.id);
+  const telemetryA = await fetchThreadTelemetry(config, spec1.id, { includeCost: false });
   const resolvedA = TraceDiffer.resolveTurnFromTelemetry(telemetryA, target1, spec1.turnIndex);
 
   // Fetch telemetry for spec2 (reuse telemetryA if same thread)
-  const telemetryB = spec2.id === spec1.id ? telemetryA : await fetchThreadTelemetry(config, spec2.id);
+  const telemetryB = spec2.id === spec1.id ? telemetryA : await fetchThreadTelemetry(config, spec2.id, { includeCost: false });
   const resolvedB = TraceDiffer.resolveTurnFromTelemetry(telemetryB, target2 || target1, spec2.turnIndex);
 
   const differ = new TraceDiffer();
@@ -305,7 +345,7 @@ export async function runContext(
     return 1;
   }
 
-  const telemetry = await fetchThreadTelemetry(config, threadId);
+  const telemetry = await fetchThreadTelemetry(config, threadId, { includeCost: false });
   const budgetNum = flags.budget ? parseInt(flags.budget, 10) : 500;
 
   const summarizer = new ContextSummarizer();
@@ -376,7 +416,7 @@ export async function runTranscript(threadId: string, config: Config, flags: Tra
     return 1;
   }
 
-  const telemetry = new ThreadQueryEngine().filter(await fetchThreadTelemetry(config, threadId), {
+  const telemetry = new ThreadQueryEngine().filter(await fetchThreadTelemetry(config, threadId, { includeCost: false }), {
     agentFilter: flags.agent,
     lastN: last,
     targetTurn: turn,
