@@ -13,6 +13,7 @@ import { STEER_SPAN_NAME } from "../contract.js";
 import type { AgentTurn, SpanNode, SteeredMessage, ThreadTelemetry } from "../models.js";
 import { agentNameOf, findRootSpan, isToolCall, toolNameOf } from "./aggregator.js";
 import { parseBuzzEnvelope } from "./envelope.js";
+import { extractLlmSpanMetrics, isLlmSpan, perCallIndexOf, toolCallsAskedBy } from "./llm-spans.js";
 
 /** What a runtime recorded as the input or the output of a span: the text as it is, and the JSON read out of it when it is one. */
 export interface Payload {
@@ -64,8 +65,11 @@ export interface ModelStep extends StepBase {
   model: string | null;
   durationMs: number | null;
   promptTokens: number;
+  freshInputTokens: number;
   completionTokens: number;
+  reasoningTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens: number;
   asked: string[];
 }
 
@@ -128,9 +132,6 @@ export interface TranscriptOptions {
   failuresOnly?: boolean;
 }
 
-/** The most tool calls one model call is read to have asked for. */
-const MAX_ASKS = 64;
-
 /** A finite number from a span attribute, else null. */
 function finite(value: unknown): number | null {
   if (value === undefined || value === null || value === "") {
@@ -162,38 +163,21 @@ export function decodePayload(raw: unknown): Payload | null {
   return payload;
 }
 
-const isLlmCall = (span: SpanNode): boolean => span.name.startsWith("llm:") || span.spanKind === "LLM";
-
-/** The model call (`llm.iteration`, else its position among the turn's model calls) that asked for each tool call id. */
+/** The model call (`llm.iteration` / `*.llm_call.index`, else its position among the turn's model calls) that asked for each tool call id. */
 function modelCallsByToolCall(spans: SpanNode[]): Map<string, number> {
   const byCall = new Map<string, number>();
   let ordinal = 0;
   for (const span of spans) {
-    if (!isLlmCall(span)) {
+    if (!isLlmSpan(span)) {
       continue;
     }
     ordinal += 1;
-    const iteration = finite(span.attributes["llm.iteration"]) ?? ordinal;
+    const iteration = perCallIndexOf(span) ?? ordinal;
     for (const call of toolCallsAskedBy(span)) {
       byCall.set(call.id, iteration);
     }
   }
   return byCall;
-}
-
-/** The tool calls a model call asked for (`llm.output_messages.0.message.tool_calls.N`), in order. */
-function toolCallsAskedBy(span: SpanNode): Array<{ id: string; name: string | null }> {
-  const asked: Array<{ id: string; name: string | null }> = [];
-  for (let i = 0; i < MAX_ASKS; i++) {
-    const prefix = `llm.output_messages.0.message.tool_calls.${i}.tool_call`;
-    const id = span.attributes[`${prefix}.id`];
-    if (typeof id !== "string") {
-      break;
-    }
-    const name = span.attributes[`${prefix}.function.name`];
-    asked.push({ id, name: typeof name === "string" ? name : null });
-  }
-  return asked;
 }
 
 const startOf = (span: SpanNode): number => (span.startTime ? span.startTime.getTime() : Number.POSITIVE_INFINITY);
@@ -287,9 +271,9 @@ export class TranscriptBuilder {
       }
       if (isToolCall(span)) {
         add(this.toolStep(span, asked, posts), startOf(span));
-      } else if (isLlmCall(span)) {
+      } else if (isLlmSpan(span)) {
         ordinal += 1;
-        const modelCall = finite(span.attributes["llm.iteration"]) ?? ordinal;
+        const modelCall = perCallIndexOf(span) ?? ordinal;
         if (options.verbose) {
           add(this.modelStep(span, modelCall), startOf(span));
         }
@@ -358,19 +342,22 @@ export class TranscriptBuilder {
   }
 
   private modelStep(span: SpanNode, modelCall: number): ModelStep {
-    const attrs = span.attributes;
-    const model = attrs["llm.model_name"];
+    const m = extractLlmSpanMetrics(span, modelCall);
+    const model = span.attributes["llm.model_name"];
     return {
       seq: 0,
       type: "model",
       at: span.startTime ?? null,
       modelCall,
       model: typeof model === "string" ? model : null,
-      durationMs: span.startTime && span.endTime ? span.durationMs : null,
-      promptTokens: finite(attrs["llm.token_count.prompt"]) ?? 0,
-      completionTokens: finite(attrs["llm.token_count.completion"]) ?? 0,
-      cacheReadTokens: finite(attrs["llm.token_count.prompt_details.cache_read"]) ?? 0,
-      asked: toolCallsAskedBy(span).map((call) => call.name ?? call.id),
+      durationMs: m.durationMs,
+      promptTokens: m.promptTokens,
+      freshInputTokens: m.freshInputTokens,
+      completionTokens: m.completionTokens,
+      reasoningTokens: m.reasoningTokens,
+      cacheReadTokens: m.cacheReadTokens,
+      cacheWriteTokens: m.cacheWriteTokens,
+      asked: m.asked.map((call) => call.name ?? call.id),
     };
   }
 

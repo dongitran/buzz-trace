@@ -11,9 +11,9 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { PhoenixClient, type PhoenixSession } from "./clients/index.js";
 import { Config, ConfigOptions } from "./config.js";
-import { ThreadAggregator, AnomalyDetector, ThreadQueryEngine, TraceDiffer, ContextSummarizer, TranscriptBuilder, extractDialogue } from "./engine/index.js";
+import { ThreadAggregator, AnomalyDetector, ThreadQueryEngine, TraceDiffer, ContextSummarizer, TranscriptBuilder, extractDialogue, CallsBuilder } from "./engine/index.js";
 import { createRequire } from "node:module";
-import { JsonRenderer, MarkdownRenderer, TerminalRenderer, TranscriptRenderer } from "./formatters/index.js";
+import { JsonRenderer, MarkdownRenderer, TerminalRenderer, TranscriptRenderer, CallsRenderer } from "./formatters/index.js";
 import { ThreadTelemetry } from "./models.js";
 
 const require = createRequire(import.meta.url);
@@ -33,6 +33,7 @@ COMMANDS:
   diff <trace1> <trace2> Compare two agent turns/traces (models, duration Δ, tokens Δ, tools)
   context <thread_id>   Adaptive context summarizer prioritizing intent, outcome & failed tools
   analyze <thread_id>   Perform automated diagnostic & anomaly detection on a thread
+  calls <thread_id>     Per-call LLM token & cache breakdown across every turn of a session
   transcript <thread_id> Every request and response in order, whole: nothing cut (--dialogue: who said what)
   sessions              List recent active sessions and thread traces
   watch <thread_id>     Live monitor thread execution in real-time
@@ -446,6 +447,67 @@ export async function runTranscript(threadId: string, config: Config, flags: Tra
   return 0;
 }
 
+export interface CallsFlags {
+  json?: boolean;
+  compact?: boolean;
+  flat?: boolean;
+  markdown?: boolean;
+  dialogue?: boolean;
+  failures?: boolean;
+  toolName?: string;
+  toolInput?: string;
+  agent?: string;
+  last?: string;
+  turn?: string;
+  noColor?: boolean;
+}
+
+/**
+ * Per-call LLM view of a whole session: every LLM call across every turn with fresh input, cache read/write,
+ * output, reasoning, totals, tools asked, and context growth. Refuses inapplicable flags before querying Phoenix.
+ */
+export async function runCalls(threadId: string, config: Config, flags: CallsFlags): Promise<number> {
+  if (flags.dialogue) {
+    console.error("Error: --dialogue applies to 'transcript', not 'calls'.");
+    return 1;
+  }
+  if (flags.toolInput) {
+    console.error("Error: --tool-input (--cmd) does not apply to 'calls'.");
+    return 1;
+  }
+  if (flags.toolName) {
+    console.error("Error: --tool does not apply to 'calls': narrow by --turn, --last, or --agent instead.");
+    return 1;
+  }
+  if (flags.failures) {
+    console.error("Error: --failures does not apply to 'calls': use 'query --failures' or 'transcript --failures' instead.");
+    return 1;
+  }
+  const turn = positiveInteger(flags.turn);
+  const last = positiveInteger(flags.last);
+  if (turn === null || last === null) {
+    console.error(`Error: --${turn === null ? "turn" : "last"} must be a positive whole number.`);
+    return 1;
+  }
+
+  const telemetry = new ThreadQueryEngine().filter(await fetchThreadTelemetry(config, threadId), {
+    agentFilter: flags.agent,
+    lastN: last,
+    targetTurn: turn,
+  });
+  const report = new CallsBuilder().build(telemetry);
+  const renderer = new CallsRenderer(!flags.noColor);
+
+  if (flags.json) {
+    console.log(renderer.json(report, { compact: flags.compact, flat: flags.flat }));
+  } else if (flags.markdown) {
+    console.log(renderer.markdown(report));
+  } else {
+    console.log(renderer.terminal(report));
+  }
+  return 0;
+}
+
 export async function runSessions(config: Config, limit = 10): Promise<number> {
   const sessions: PhoenixSession[] = await clientFor(config).listSessions(config.project, limit);
   const sourceLabel = config.endpoint;
@@ -811,6 +873,26 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
           flat: values.flat,
           json: isJsonPreferred,
           compact: isCompactPreferred,
+          noColor: values["no-color"],
+        });
+      }
+      case "calls": {
+        if (!targetId) {
+          console.error("Error: 'calls' requires a thread_id argument.");
+          return 1;
+        }
+        return await runCalls(targetId, config, {
+          json: isJsonPreferred,
+          compact: isCompactPreferred,
+          flat: values.flat,
+          markdown: values.markdown,
+          dialogue: values.dialogue,
+          failures: values.failures || values.errors,
+          toolName: values.tool,
+          toolInput: values["tool-input"] || values.cmd,
+          agent: values.agent,
+          last: values.last,
+          turn: values.turn,
           noColor: values["no-color"],
         });
       }

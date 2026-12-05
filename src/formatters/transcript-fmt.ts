@@ -253,11 +253,16 @@ export class TranscriptRenderer {
       case "assistant":
         return [`${head}  ${this.cyan("assistant")}${step.modelCall === null ? "" : `  ${this.dim(`(model call ${step.modelCall})`)}`}`, ...indent(textLines(step.text), 4)];
       case "model": {
-        const cache = step.cacheReadTokens > 0 ? ` (cache ${NUMBER.format(step.cacheReadTokens)})` : "";
+        const cacheParts = [
+          ...(step.cacheReadTokens > 0 ? [`${NUMBER.format(step.cacheReadTokens)} read`] : []),
+          ...(step.cacheWriteTokens > 0 ? [`${NUMBER.format(step.cacheWriteTokens)} write`] : []),
+        ];
+        const cache = cacheParts.length > 0 ? ` (cache ${cacheParts.join(", ")})` : "";
+        const reas = step.reasoningTokens > 0 ? ` (reasoning ${NUMBER.format(step.reasoningTokens)})` : "";
         const asked = step.asked.length > 0 ? ` · asked: ${step.asked.join(", ")}` : "";
         const took = step.durationMs === null ? "" : ` · ${Math.round(step.durationMs)}ms`;
         return [
-          `${head}  ${this.dim(`model call ${step.modelCall ?? "?"} · ${step.model ?? "model"} · ${step.promptTokens} → ${step.completionTokens} tokens${cache}${took}${asked}`)}`,
+          `${head}  ${this.dim(`model call ${step.modelCall ?? "?"} · ${step.model ?? "model"} · ${step.promptTokens} → ${step.completionTokens} tokens${cache}${reas}${took}${asked}`)}`,
         ];
       }
       case "steer": {
@@ -362,9 +367,14 @@ export class TranscriptRenderer {
       case "assistant":
         return [`### #${step.seq} assistant · ${at}${step.modelCall === null ? "" : ` · model call ${step.modelCall}`}`, "", ...fence(textLines(step.text)), ""];
       case "model": {
-        const cache = step.cacheReadTokens > 0 ? ` (cache ${NUMBER.format(step.cacheReadTokens)})` : "";
+        const cacheParts = [
+          ...(step.cacheReadTokens > 0 ? [`${NUMBER.format(step.cacheReadTokens)} read`] : []),
+          ...(step.cacheWriteTokens > 0 ? [`${NUMBER.format(step.cacheWriteTokens)} write`] : []),
+        ];
+        const cache = cacheParts.length > 0 ? ` (cache ${cacheParts.join(", ")})` : "";
+        const reas = step.reasoningTokens > 0 ? ` (reasoning ${NUMBER.format(step.reasoningTokens)})` : "";
         const asked = step.asked.length > 0 ? ` · asked: ${step.asked.join(", ")}` : "";
-        return [`### #${step.seq} model call ${step.modelCall ?? "?"} · ${step.model ?? "model"} · ${step.promptTokens} → ${step.completionTokens} tokens${cache} · ${at}${asked}`, ""];
+        return [`### #${step.seq} model call ${step.modelCall ?? "?"} · ${step.model ?? "model"} · ${step.promptTokens} → ${step.completionTokens} tokens${cache}${reas} · ${at}${asked}`, ""];
       }
       case "steer":
         return [
@@ -426,8 +436,11 @@ export class TranscriptRenderer {
           model: step.model,
           duration_ms: step.durationMs,
           prompt_tokens: step.promptTokens,
+          fresh_input_tokens: step.freshInputTokens,
           completion_tokens: step.completionTokens,
+          reasoning_tokens: step.reasoningTokens,
           cache_read_tokens: step.cacheReadTokens,
+          cache_write_tokens: step.cacheWriteTokens,
           asked: step.asked,
         };
       case "steer":
