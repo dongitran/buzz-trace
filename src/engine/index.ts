@@ -3,6 +3,7 @@
  */
 
 export * from "./aggregator.js";
+export * from "./llm-spans.js";
 export * from "./analyzer.js";
 export * from "./query.js";
 export * from "./differ.js";

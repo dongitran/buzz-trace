@@ -177,12 +177,15 @@ export class AnomalyDetector {
       const context = contextOf(turn);
       if (context >= this.tokenBloatThreshold) {
         const calls = turn.modelCalls ?? 1;
+        const measured = turn.modelCallsSource === "spans";
         anomalies.push({
           type: "TOKEN_BLOAT",
           severity: "WARNING",
           message:
             calls > 1
-              ? `Excessive prompt context in Turn ${turn.turnIndex}: ~${context.toLocaleString()} tokens per model call (${turn.promptTokens.toLocaleString()} summed over ~${calls} calls; threshold: ${this.tokenBloatThreshold.toLocaleString()} per call).`
+              ? measured
+                ? `Excessive prompt context in Turn ${turn.turnIndex}: peak ${context.toLocaleString()} tokens in one model call (${turn.promptTokens.toLocaleString()} summed across ${calls} calls; threshold: ${this.tokenBloatThreshold.toLocaleString()} per call).`
+                : `Excessive prompt context in Turn ${turn.turnIndex}: ~${context.toLocaleString()} tokens per model call (${turn.promptTokens.toLocaleString()} summed over ~${calls} calls; threshold: ${this.tokenBloatThreshold.toLocaleString()} per call).`
               : `Excessive prompt context in Turn ${turn.turnIndex}: ${turn.promptTokens.toLocaleString()} tokens (threshold: ${this.tokenBloatThreshold.toLocaleString()}).`,
           turnIndex: turn.turnIndex,
           traceId: turn.traceId,
@@ -278,13 +281,15 @@ export class AnomalyDetector {
         const explainedPerRound = Math.round(visible / rounds);
         const unexplainedPerRound = Math.max(0, perRound - explainedPerRound);
         const resent = unexplainedPerRound >= 5000 && unexplainedPerRound >= perRound / 2;
+        const firstMeasured = first.modelCallsSource === "spans";
+        const lastMeasured = last.modelCallsSource === "spans";
         anomalies.push({
           type: "CONTEXT_GROWTH",
           // Growth is a cost observation, not a failure (--failures lists WARNINGs): it warns only once the context is large.
           severity: lastContext >= this.tokenBloatThreshold / 2 ? "WARNING" : "INFO",
           message:
-            `Context per model call of ${agent} grew from ~${firstContext.toLocaleString()} (Turn ${first.turnIndex}) to ` +
-            `~${lastContext.toLocaleString()} (Turn ${last.turnIndex}), about +${perRound.toLocaleString()} a round. ` +
+            `Context per model call of ${agent} grew from ${firstMeasured ? "" : "~"}${firstContext.toLocaleString()} (Turn ${first.turnIndex}) to ` +
+            `${lastMeasured ? "" : "~"}${lastContext.toLocaleString()} (Turn ${last.turnIndex}), about +${perRound.toLocaleString()} a round. ` +
             (resent
               ? `Only ~${explainedPerRound.toLocaleString()} a round is visible in the spans (replies, tool results, new messages): ` +
                 `~${unexplainedPerRound.toLocaleString()} a round is re-sent with every prompt, so check whether each prompt repeats a large static block.`
