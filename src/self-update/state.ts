@@ -20,6 +20,7 @@ export interface UpdateState {
   readonly lastFailureReason?: string;
   readonly notifiedVersion?: string;
   readonly notifiedAt?: string;
+  readonly skillSyncedVersion?: string;
   readonly lastInstall?: InstallAttempt;
 }
 
@@ -53,7 +54,8 @@ type StateStringField =
   | "lastFailureAt"
   | "lastFailureReason"
   | "notifiedVersion"
-  | "notifiedAt";
+  | "notifiedAt"
+  | "skillSyncedVersion";
 
 const STATE_STRING_FIELDS: readonly StateStringField[] = [
   "checkedAt",
@@ -62,6 +64,7 @@ const STATE_STRING_FIELDS: readonly StateStringField[] = [
   "lastFailureReason",
   "notifiedVersion",
   "notifiedAt",
+  "skillSyncedVersion",
 ];
 
 const MAX_LOCK_ATTEMPTS = 3;

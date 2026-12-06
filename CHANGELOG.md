@@ -5,6 +5,42 @@ All notable changes to `buzz-trace` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-06
+
+`buzz-trace` now automatically discovers installed global AI coding agent runtimes and keeps the bundled `buzz-trace` skill
+synchronized across global installs, package-manager upgrades, and automatic or manual `self-update` — safely, silently, and
+without creating directories for uninstalled agents.
+
+### Added
+- **Automatic global AI skill synchronization (`src/skill-sync/`, `bin/postinstall.js`)**:
+  - Runs automatically on global package installs and updates (`package.json` `postinstall`), immediately after verified
+    automatic and manual `self-update` installs (even when `--ignore-scripts` is passed), opportunistically on the first CLI
+    run when `postinstall` was skipped (`bun`, `pnpm` v10+, `--ignore-scripts`, or `sudo` installs), and during `0.7.2 -> 0.8.0`
+    re-exec upgrades (`BUZZ_TRACE_SELF_UPDATE_REEXEC=1`).
+  - Auto-detects 25+ global AI agent runtimes (Claude Code, Antigravity unified/legacy/CLI, Codex, Cursor, Grok, Gemini CLI
+    with `GEMINI_CLI_HOME` and marker-gated detection so bare `~/.gemini` never false-positives, Windsurf, GitHub Copilot,
+    OpenCode, Cline, Roo Code, Kiro CLI, Amp, Goose, Factory Droid, OpenHands, Trae / Trae CN, Kilo Code, Augment, Continue,
+    Junie, Qwen Code, Mistral Vibe, Universal Agents) plus custom paths in `BUZZ_TRACE_SKILL_EXTRA_DIRS`.
+  - Records `skillSyncedVersion` in `update-state.json` (schema `version: 1`, backward-compatible) to avoid redundant syncs.
+- **Cross-OS hardening & fail-open safety**:
+  - Works across Windows, WSL (including DrvFs mounts), Linux, and macOS with standalone directory copies, atomic backup-swap
+    replacement with rollback, Windows `EPERM`/`EBUSY` in-place per-file fallback, NTFS junction `\\?\` prefix normalization,
+    dangling-symlink replacement, valid shared-symlink preservation, and strict per-target fault isolation.
+  - Guards against `root:root` `$HOME` ownership pollution under POSIX `sudo` (checking both `SUDO_USER` and `$HOME` UID under
+    `uid === 0`), skips local installs, `CI`, test runners (`VITEST`, `NODE_ENV=test`), `npm_config_dry_run`, git checkouts,
+    ephemeral runners (`npx`/`dlx`/`bunx`), and nested self-update subprocesses (`BUZZ_TRACE_SELF_UPDATE_REEXEC=1`).
+  - Never writes to `stdout`, never emits `stderr` unless `BUZZ_TRACE_SKILL_SYNC_DEBUG=1` (or `BUZZ_TRACE_UPDATE_DEBUG=1`),
+    and never fails `npm install`, `self-update`, or any CLI command.
+- **Configuration & public exports**:
+  - `BUZZ_TRACE_AUTO_SKILL_SYNC` (`on` | `off`), `BUZZ_TRACE_SKILL_SYNC_DEBUG`, and `BUZZ_TRACE_SKILL_EXTRA_DIRS`.
+  - Re-exports `./skill-sync/index.js` from `src/index.ts`.
+
+### Changed
+- `buzz-trace install-skill` now auto-detects installed global AI agent runtimes when `--target` is omitted (preserving the
+  `~/.claude` + `~/.agents` fallback on an empty `$HOME`) and normalizes Windows NTFS junction `\\?\` paths on link comparison.
+- `tests/setup.ts` and `tests/self-update-e2e.test.ts` sanitize agent override and skill-sync environment variables for
+  hermetic test runs.
+
 ## [0.7.2] - 2026-12-06
 
 ### Changed

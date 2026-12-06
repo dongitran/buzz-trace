@@ -1,6 +1,17 @@
+import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
+import {
+  evaluateRuntimeSkillSyncPolicy,
+  isSkillSyncDebugEnabled,
+  syncInstalledGlobalSkills,
+  tryResolveUserHomeDir,
+  type SkillSyncReport,
+  type SyncInstalledSkillsOptions,
+} from "../skill-sync/index.js";
 import {
   detectInstallLocation,
+  isUpgradableKind,
   type DetectInstallLocationOptions,
   type InstallLocation,
 } from "./install-location.js";
@@ -95,6 +106,7 @@ export interface RunSelfUpdateOptions {
   readonly reexecImpl?: (options: ReexecProcessOptions) => Promise<ReexecOutcome>;
   readonly detectLocationImpl?: (options: DetectInstallLocationOptions) => InstallLocation;
   readonly readVersionImpl?: (packageDir: string, expectedName: string) => string | undefined;
+  readonly syncSkillsImpl?: (options: SyncInstalledSkillsOptions) => SkillSyncReport;
   readonly prefetchedRegistryResult?: RegistryCheckResult;
 }
 
@@ -144,36 +156,6 @@ export interface SelfUpdateCommandResult {
 function getCurrentTime(nowOption: Date | (() => Date) | undefined): Date {
   const date = typeof nowOption === "function" ? nowOption() : (nowOption ?? new Date());
   return Number.isFinite(date.getTime()) ? date : new Date();
-}
-
-function readTrimmedNonEmpty(value: string | undefined): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function resolveHomeDir(
-  explicitHomeDir: string | undefined,
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform,
-): string {
-  if (explicitHomeDir !== undefined) {
-    return explicitHomeDir;
-  }
-  const envHome =
-    platform === "win32"
-      ? (readTrimmedNonEmpty(env.USERPROFILE) ?? readTrimmedNonEmpty(env.HOME))
-      : readTrimmedNonEmpty(env.HOME);
-  if (envHome !== undefined) {
-    return envHome;
-  }
-  try {
-    return os.homedir();
-  } catch {
-    return os.tmpdir();
-  }
 }
 
 function parseIsoTimestamp(raw: string | undefined): number | undefined {
@@ -278,6 +260,7 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
   const env = options.env ?? process.env;
   const manual = options.manual ?? false;
   const debug = isTruthyFlag(env.BUZZ_TRACE_UPDATE_DEBUG);
+  const skillSyncDebug = debug || isSkillSyncDebugEnabled(env);
   const quiet = options.quiet ?? false;
   const writeStderr =
     options.stderr ??
@@ -288,6 +271,12 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
   const logDebug = (message: string): void => {
     if (debug) {
       writeStderr(sanitizeSingleLine(`[self-update] ${message}`));
+    }
+  };
+
+  const logSkillSyncDebug = (message: string): void => {
+    if (skillSyncDebug) {
+      writeStderr(sanitizeSingleLine(`[self-update] skill-sync: ${message}`));
     }
   };
 
@@ -344,13 +333,98 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
     }
 
     // Step 2: Load state, check failure backoff & TTL cache, or query registry.
-    const homeDir = resolveHomeDir(options.homeDir, env, platform);
+    const resolvedUserHome = tryResolveUserHomeDir({
+      homeDir: options.homeDir,
+      env,
+      platform,
+    });
+    const homeDir = resolvedUserHome ?? os.tmpdir();
     const statePaths = resolveStatePaths(env, homeDir);
     const nowDate = getCurrentTime(options.now);
     const nowMs = nowDate.getTime();
     const nowIso = nowDate.toISOString();
 
     let state = readUpdateState(statePaths.statePath);
+
+    const trySyncGlobalSkills = (
+      packageDir: string | undefined,
+      targetVersion: string,
+    ): boolean => {
+      if (packageDir === undefined || packageDir.trim() === "") {
+        return false;
+      }
+      if (resolvedUserHome === undefined) {
+        logSkillSyncDebug(`skipped for ${targetVersion}: could not resolve user home directory`);
+        return false;
+      }
+
+      const policyDecision = evaluateRuntimeSkillSyncPolicy({
+        env,
+        platform,
+        homeDir: resolvedUserHome,
+        manual,
+      });
+      if (!policyDecision.allow) {
+        logSkillSyncDebug(`skipped for ${targetVersion}: ${policyDecision.reason}`);
+        return false;
+      }
+
+      const customSyncImpl = options.syncSkillsImpl;
+      if (customSyncImpl === undefined) {
+        const pathMod = platform === "win32" ? path.win32 : path.posix;
+        const skillFile = pathMod.join(packageDir, "skills", "buzz-trace", "SKILL.md");
+        try {
+          if (!fs.existsSync(skillFile)) {
+            logSkillSyncDebug(
+              `skipped for ${targetVersion}: bundled skill not found at ${skillFile}`,
+            );
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+
+      const syncImpl = customSyncImpl ?? syncInstalledGlobalSkills;
+      try {
+        const report = syncImpl({
+          packageDir,
+          homeDir: resolvedUserHome,
+          env,
+          platform,
+          debugLog: logSkillSyncDebug,
+        });
+        logSkillSyncDebug(
+          `synced for ${targetVersion}: ok=${String(report.ok)} detected=${String(report.detectedCount)} ` +
+            `installed=${String(report.summary.installed)} updated=${String(report.summary.updated)} ` +
+            `failed=${String(report.summary.failed)}`,
+        );
+        return report.ok === true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logSkillSyncDebug(`failed safely for ${targetVersion}: ${msg}`);
+        return false;
+      }
+    };
+
+    // Opportunistic first-run skill sync for package managers or environments that
+    // skipped postinstall (e.g., bun, pnpm v10+, --ignore-scripts, or sudo installs).
+    if (
+      !manual &&
+      options.command !== "install-skill" &&
+      isUpgradableKind(location.kind) &&
+      location.packageDir !== undefined &&
+      state.skillSyncedVersion !== options.currentVersion
+    ) {
+      const syncedCurrent = trySyncGlobalSkills(location.packageDir, options.currentVersion);
+      if (syncedCurrent) {
+        state = {
+          ...state,
+          skillSyncedVersion: options.currentVersion,
+        };
+        safeWriteUpdateState(statePaths.statePath, state, logDebug);
+      }
+    }
     let resolvedRegistryUrl: string | undefined;
     const getRegistryUrl = (): string => {
       if (resolvedRegistryUrl === undefined) {
@@ -562,6 +636,7 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
         version: string,
         ok: boolean,
         reason?: string,
+        skillSyncedVersion?: string,
       ): void => {
         const finishedAtIso = getCurrentTime(options.now).toISOString();
         // Re-read state inside the lock so concurrent external mutations are never lost.
@@ -575,6 +650,7 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
           checkedAt: latestState.checkedAt ?? state.checkedAt ?? nowIso,
           latest: latestState.latest ?? latest,
           lastInstall,
+          ...(skillSyncedVersion !== undefined ? { skillSyncedVersion } : {}),
         };
         safeWriteUpdateState(statePaths.statePath, nextState, logDebug);
       };
@@ -625,7 +701,13 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
         return { kind: "failed", latest, reason };
       }
 
-      persistInstallAttempt(installedVersion, true);
+      const skillsSynced = trySyncGlobalSkills(verifyDir, installedVersion);
+      persistInstallAttempt(
+        installedVersion,
+        true,
+        undefined,
+        skillsSynced ? installedVersion : undefined,
+      );
       emitNotice(`Updated ${options.packageName} to ${installedVersion}.`);
       updatedTo = installedVersion;
     } finally {
@@ -695,7 +777,12 @@ export async function runSelfUpdateCommand(
 ): Promise<SelfUpdateCommandResult> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const homeDir = resolveHomeDir(options.homeDir, env, platform);
+  const resolvedUserHome = tryResolveUserHomeDir({
+    homeDir: options.homeDir,
+    env,
+    platform,
+  });
+  const stateHomeDir = resolvedUserHome ?? os.tmpdir();
   const binPath = options.binPath ?? process.argv[1] ?? "";
   const checkOnly = options.checkOnly ?? false;
   const detectLocation = options.detectLocationImpl ?? detectInstallLocation;
@@ -712,11 +799,11 @@ export async function runSelfUpdateCommand(
     env,
     location,
   });
-  const statePaths = resolveStatePaths(env, homeDir);
+  const statePaths = resolveStatePaths(env, stateHomeDir);
   const registryUrl = resolveRegistryUrl({
     packageName: options.packageName,
     env,
-    homeDir,
+    homeDir: stateHomeDir,
     platform,
   });
 
@@ -796,7 +883,7 @@ export async function runSelfUpdateCommand(
     ...options,
     env,
     platform,
-    homeDir,
+    homeDir: resolvedUserHome,
     binPath,
     manual: true,
     reexec: false,

@@ -32,6 +32,7 @@ import {
   type UpdateState,
 } from "../src/self-update/state.js";
 import * as selfUpdateBarrel from "../src/self-update/index.js";
+import type { SkillSyncReport } from "../src/skill-sync/index.js";
 
 interface FakeChild extends EventEmitter {
   pid: number;
@@ -1259,7 +1260,7 @@ describe("self-update reexec & orchestrator", () => {
         packageName: "buzz-trace",
         currentVersion: "0.7.0",
         binName: "buzz-trace",
-        platform: "linux",
+        platform: process.platform,
         env: {
           HOME: injectedHome,
           BUZZ_TRACE_AUTO_UPDATE: "on",
@@ -1571,6 +1572,275 @@ describe("self-update reexec & orchestrator", () => {
         "unexpected self-update error: unexpected post-install crash",
       );
       expect(res.output).toContain("result=failed");
+    });
+
+    it("invokes syncSkillsImpl with verifyDir on verified auto & manual updates, fails open on throw, and honors BUZZ_TRACE_AUTO_SKILL_SYNC=off", async () => {
+      const okReport = (packageDir?: string): SkillSyncReport => ({
+        ok: true,
+        sourceDir: path.join(packageDir ?? "", "skills", "buzz-trace"),
+        runtime: "linux",
+        detectedCount: 1,
+        results: [],
+        summary: {
+          installed: 1,
+          updated: 0,
+          upToDate: 0,
+          preservedLinks: 0,
+          skipped: 0,
+          failed: 0,
+        },
+      });
+
+      // 1. Verified auto-update calls syncSkillsImpl with post-install verifyDir and stamps skillSyncedVersion
+      const autoSyncSpy = vi.fn((opts) => okReport(opts.packageDir));
+      const statePath = writeState({
+        version: 1,
+        skillSyncedVersion: "0.8.0",
+      });
+      const autoOutcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.8.0",
+        binName: "buzz-trace",
+        homeDir,
+        reexec: false,
+        env: baseEnv(),
+        stderr: () => {},
+        detectLocationImpl: vi
+          .fn()
+          .mockReturnValueOnce(pnpmLocation("0.8.0"))
+          .mockReturnValueOnce(pnpmLocation("0.8.1")),
+        fetchImpl: createFetchMock("0.8.1") as unknown as typeof fetch,
+        spawnImpl: createSpawnSuccess() as unknown as SpawnLike,
+        readVersionImpl: () => "0.8.1",
+        syncSkillsImpl: autoSyncSpy,
+      });
+
+      expect(autoOutcome).toEqual({
+        kind: "updated",
+        from: "0.8.0",
+        to: "0.8.1",
+        reexeced: false,
+      });
+      expect(autoSyncSpy).toHaveBeenCalledTimes(1);
+      expect(autoSyncSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          packageDir: pnpmLocation("0.8.1").packageDir,
+          homeDir,
+        }),
+      );
+      expect(readUpdateState(statePath).skillSyncedVersion).toBe("0.8.1");
+
+      // 2. Verified manual self-update calls syncSkillsImpl with verifyDir and stamps skillSyncedVersion
+      const manualSyncSpy = vi.fn((opts) => okReport(opts.packageDir));
+      const manualStateDir = path.join(tmpDir, "state-manual-sync");
+      const manualRes = await runSelfUpdateCommand({
+        ...baseCommandOptions({
+          currentVersion: "0.8.0",
+          env: baseEnv({ BUZZ_TRACE_STATE_DIR: manualStateDir }),
+          fetchImpl: createFetchMock("0.8.2") as unknown as typeof fetch,
+          spawnImpl: createSpawnSuccess() as unknown as SpawnLike,
+          detectLocationImpl: vi
+            .fn()
+            .mockReturnValueOnce(pnpmLocation("0.8.0"))
+            .mockReturnValueOnce(pnpmLocation("0.8.2")),
+          readVersionImpl: () => "0.8.2",
+          syncSkillsImpl: manualSyncSpy,
+        }),
+        json: true,
+      });
+
+      expect(manualRes.exitCode).toBe(0);
+      expect(manualRes.report.result).toBe("updated");
+      expect(manualSyncSpy).toHaveBeenCalledTimes(1);
+      expect(manualSyncSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          packageDir: pnpmLocation("0.8.2").packageDir,
+          homeDir,
+        }),
+      );
+      expect(
+        readUpdateState(resolveStatePaths(baseEnv({ BUZZ_TRACE_STATE_DIR: manualStateDir }), homeDir).statePath)
+          .skillSyncedVersion,
+      ).toBe("0.8.2");
+
+      // 3. Fails open when syncSkillsImpl throws (update still succeeds, zero stderr when quiet, no stamp)
+      const throwStateDir = path.join(tmpDir, "state-throw-sync");
+      const stderrThrow: string[] = [];
+      const throwOutcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.8.0",
+        binName: "buzz-trace",
+        homeDir,
+        reexec: false,
+        quiet: true,
+        env: baseEnv({ BUZZ_TRACE_STATE_DIR: throwStateDir }),
+        stderr: (line) => stderrThrow.push(line),
+        detectLocationImpl: vi
+          .fn()
+          .mockReturnValueOnce(pnpmLocation("0.8.0"))
+          .mockReturnValueOnce(pnpmLocation("0.8.1")),
+        fetchImpl: createFetchMock("0.8.1") as unknown as typeof fetch,
+        spawnImpl: createSpawnSuccess() as unknown as SpawnLike,
+        readVersionImpl: () => "0.8.1",
+        syncSkillsImpl: () => {
+          throw new Error("simulated skill sync crash");
+        },
+      });
+
+      expect(throwOutcome).toEqual({
+        kind: "updated",
+        from: "0.8.0",
+        to: "0.8.1",
+        reexeced: false,
+      });
+      expect(stderrThrow).toEqual([]);
+      expect(
+        readUpdateState(resolveStatePaths(baseEnv({ BUZZ_TRACE_STATE_DIR: throwStateDir }), homeDir).statePath)
+          .skillSyncedVersion,
+      ).toBeUndefined();
+
+      // 4. Skips syncSkillsImpl completely when BUZZ_TRACE_AUTO_SKILL_SYNC=off
+      const offSyncSpy = vi.fn((opts) => okReport(opts.packageDir));
+      const offStateDir = path.join(tmpDir, "state-off-sync");
+      const offOutcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.8.0",
+        binName: "buzz-trace",
+        homeDir,
+        reexec: false,
+        env: baseEnv({
+          BUZZ_TRACE_STATE_DIR: offStateDir,
+          BUZZ_TRACE_AUTO_SKILL_SYNC: "off",
+        }),
+        stderr: () => {},
+        detectLocationImpl: vi
+          .fn()
+          .mockReturnValueOnce(pnpmLocation("0.8.0"))
+          .mockReturnValueOnce(pnpmLocation("0.8.1")),
+        fetchImpl: createFetchMock("0.8.1") as unknown as typeof fetch,
+        spawnImpl: createSpawnSuccess() as unknown as SpawnLike,
+        readVersionImpl: () => "0.8.1",
+        syncSkillsImpl: offSyncSpy,
+      });
+
+      expect(offOutcome.kind).toBe("updated");
+      expect(offSyncSpy).not.toHaveBeenCalled();
+
+      // 5. Opportunistic first-run sync runs when skillSyncedVersion !== currentVersion even if no newer release exists
+      const firstRunSpy = vi.fn((opts) => okReport(opts.packageDir));
+      const firstRunStateDir = path.join(tmpDir, "state-first-run-sync");
+      const firstRunOutcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.8.0",
+        binName: "buzz-trace",
+        homeDir,
+        reexec: false,
+        env: baseEnv({ BUZZ_TRACE_STATE_DIR: firstRunStateDir }),
+        stderr: () => {},
+        detectLocationImpl: () => pnpmLocation("0.8.0"),
+        fetchImpl: createFetchMock("0.8.0") as unknown as typeof fetch,
+        syncSkillsImpl: firstRunSpy,
+      });
+
+      expect(firstRunOutcome).toEqual({ kind: "current", latest: "0.8.0" });
+      expect(firstRunSpy).toHaveBeenCalledTimes(1);
+      expect(firstRunSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          packageDir: pnpmLocation("0.8.0").packageDir,
+          homeDir,
+        }),
+      );
+      expect(
+        readUpdateState(
+          resolveStatePaths(baseEnv({ BUZZ_TRACE_STATE_DIR: firstRunStateDir }), homeDir).statePath,
+        ).skillSyncedVersion,
+      ).toBe("0.8.0");
+
+      // 6. Opportunistic first-run sync MUST NOT run for command="install-skill" (prevents mutating disk on --dry-run / --target / fresh install-skill)
+      const installSkillSpy = vi.fn((opts) => okReport(opts.packageDir));
+      const installSkillStateDir = path.join(tmpDir, "state-install-skill-skip");
+      const installSkillOutcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.8.0",
+        binName: "buzz-trace",
+        command: "install-skill",
+        homeDir,
+        reexec: false,
+        env: baseEnv({ BUZZ_TRACE_STATE_DIR: installSkillStateDir }),
+        stderr: () => {},
+        detectLocationImpl: () => pnpmLocation("0.8.0"),
+        fetchImpl: createFetchMock("0.8.0") as unknown as typeof fetch,
+        syncSkillsImpl: installSkillSpy,
+      });
+
+      expect(installSkillOutcome).toEqual({ kind: "current", latest: "0.8.0" });
+      expect(installSkillSpy).not.toHaveBeenCalled();
+      expect(
+        readUpdateState(
+          resolveStatePaths(baseEnv({ BUZZ_TRACE_STATE_DIR: installSkillStateDir }), homeDir)
+            .statePath,
+        ).skillSyncedVersion,
+      ).toBeUndefined();
+
+      // 7. Windows Git Bash home resolution delegates to tryResolveUserHomeDir (HOMEDRIVE+HOMEPATH beats POSIX HOME=/c/...)
+      const winGitBashSpy = vi.fn((opts) => okReport(opts.packageDir));
+      const winGitBashStateDir = path.join(tmpDir, "state-win-gitbash-home");
+      const winOutcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.8.0",
+        binName: "buzz-trace",
+        platform: "win32",
+        reexec: false,
+        env: baseEnv({
+          BUZZ_TRACE_STATE_DIR: winGitBashStateDir,
+          USERPROFILE: "",
+          HOMEDRIVE: "C:",
+          HOMEPATH: "\\Users\\alice",
+          HOME: "/c/Users/alice",
+        }),
+        stderr: () => {},
+        detectLocationImpl: () => pnpmLocation("0.8.0"),
+        fetchImpl: createFetchMock("0.8.0") as unknown as typeof fetch,
+        syncSkillsImpl: winGitBashSpy,
+      });
+
+      expect(winOutcome).toEqual({ kind: "current", latest: "0.8.0" });
+      expect(winGitBashSpy).toHaveBeenCalledTimes(1);
+      expect(winGitBashSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          homeDir: "C:\\Users\\alice",
+        }),
+      );
+
+      // 8. runSelfUpdateCommand does NOT fall back to os.tmpdir() for skill sync when no valid user home resolves
+      const noHomeSyncSpy = vi.fn((opts) => okReport(opts.packageDir));
+      const noHomeStateDir = path.join(tmpDir, "state-no-home-command");
+      const oppositePlatform: NodeJS.Platform = process.platform === "win32" ? "linux" : "win32";
+      const noHomeRes = await runSelfUpdateCommand({
+        ...baseCommandOptions({
+          currentVersion: "0.8.0",
+          homeDir: undefined,
+          platform: oppositePlatform,
+          env: {
+            HOME: "/",
+            BUZZ_TRACE_STATE_DIR: noHomeStateDir,
+          },
+          fetchImpl: createFetchMock("0.8.1") as unknown as typeof fetch,
+          spawnImpl: createSpawnSuccess() as unknown as SpawnLike,
+          detectLocationImpl: vi
+            .fn()
+            .mockReturnValueOnce(pnpmLocation("0.8.0"))
+            .mockReturnValueOnce(pnpmLocation("0.8.1")),
+          readVersionImpl: () => "0.8.1",
+          syncSkillsImpl: noHomeSyncSpy,
+        }),
+        json: true,
+      });
+
+      expect(noHomeRes.exitCode).toBe(0);
+      expect(noHomeRes.report.result).toBe("updated");
+      expect(noHomeRes.report.updated_to).toBe("0.8.1");
+      expect(noHomeSyncSpy).not.toHaveBeenCalled();
     });
   });
 });

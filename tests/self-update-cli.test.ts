@@ -87,6 +87,9 @@ describe("CLI self-update integration", () => {
     expect(help).toContain("--no-update");
     expect(help).toContain("--check");
     expect(help).toContain("BUZZ_TRACE_AUTO_UPDATE");
+    expect(help).toContain("BUZZ_TRACE_AUTO_SKILL_SYNC");
+    expect(help).toContain("BUZZ_TRACE_SKILL_SYNC_DEBUG");
+    expect(help).toContain("BUZZ_TRACE_SKILL_EXTRA_DIRS");
   });
 
   it("prints dynamic package version on --version without triggering update checks", async () => {
@@ -292,9 +295,14 @@ describe("CLI self-update integration", () => {
     }
   });
 
-  it("re-exports self-update API from src/index.ts", () => {
+  it("re-exports self-update and skill-sync APIs from src/index.ts", () => {
     expect(typeof pkgExports.readPackageMetadata).toBe("function");
     expect(typeof pkgExports.runSelfUpdate).toBe("function");
     expect(typeof pkgExports.runSelfUpdateCommand).toBe("function");
+    expect(typeof pkgExports.detectInstalledGlobalTargets).toBe("function");
+    expect(typeof pkgExports.syncInstalledGlobalSkills).toBe("function");
+    expect(typeof pkgExports.runPostinstallSkillSync).toBe("function");
+    expect(typeof pkgExports.evaluatePostinstallPolicy).toBe("function");
+    expect(typeof pkgExports.evaluateRuntimeSkillSyncPolicy).toBe("function");
   });
 });
