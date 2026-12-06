@@ -75,6 +75,11 @@ describe("self-update policy", () => {
       ["unknown", undefined],
       ["maybe", undefined],
       ["2", undefined],
+      ["constructor", undefined],
+      ["__proto__", undefined],
+      ["toString", undefined],
+      ["valueOf", undefined],
+      ["hasOwnProperty", undefined],
     ])("parses %j -> %j", (raw, want) => {
       expect(parsePolicy(raw)).toBe(want);
     });
@@ -160,6 +165,18 @@ describe("self-update policy", () => {
       expect(checkEarlySkip({ env: { VITEST: "1" } }).skip).toBe(true);
       expect(
         checkEarlySkip({ env: { CI: "true", BUZZ_TRACE_AUTO_UPDATE: "bogus" } }).skip,
+      ).toBe(true);
+      expect(
+        checkEarlySkip({ env: { CI: "1", BUZZ_TRACE_AUTO_UPDATE: "constructor" } }).skip,
+      ).toBe(true);
+      expect(
+        checkEarlySkip({ env: { VITEST: "1", BUZZ_TRACE_AUTO_UPDATE: "constructor" } }).skip,
+      ).toBe(true);
+      expect(
+        checkEarlySkip({ env: { CI: "1", BUZZ_TRACE_AUTO_UPDATE: "__proto__" } }).skip,
+      ).toBe(true);
+      expect(
+        checkEarlySkip({ env: { VITEST: "1", BUZZ_TRACE_AUTO_UPDATE: "toString" } }).skip,
       ).toBe(true);
     });
 
@@ -694,6 +711,36 @@ describe("install-location", () => {
       });
       expect(winLoc.kind).toBe("volta");
       expect(winLoc.prefix).toBe(winVolta);
+
+      // Trailing separators on VOLTA_HOME / PNPM_HOME / BUN_INSTALL strip cleanly while preserving roots
+      const customVoltaPkg = "/opt/volta/tools/image/packages/buzz-trace/lib/node_modules/buzz-trace";
+      const trailingPosixVolta = detectInstallLocation({
+        binPath: `${customVoltaPkg}/bin/buzz-trace.js`,
+        packageName: "buzz-trace",
+        binName: "buzz-trace",
+        platform: "linux",
+        env: { VOLTA_HOME: "/opt/volta///" },
+        realpath: () => `${customVoltaPkg}/bin/buzz-trace.js`,
+        exists: () => false,
+        isWritable: () => true,
+        findMetadata: () => ({ packageDir: customVoltaPkg }),
+      });
+      expect(trailingPosixVolta.kind).toBe("volta");
+      expect(trailingPosixVolta.prefix).toBe("/opt/volta");
+
+      const trailingWinVolta = detectInstallLocation({
+        binPath: `${winPkg}\\bin\\buzz-trace.js`,
+        packageName: "buzz-trace",
+        binName: "buzz-trace",
+        platform: "win32",
+        env: { VOLTA_HOME: `${winVolta}\\\\` },
+        realpath: () => `${winPkg}\\bin\\buzz-trace.js`,
+        exists: () => false,
+        isWritable: () => true,
+        findMetadata: () => ({ packageDir: winPkg }),
+      });
+      expect(trailingWinVolta.kind).toBe("volta");
+      expect(trailingWinVolta.prefix).toBe(winVolta);
     });
 
     it.each<[string, NodeJS.Platform]>([

@@ -26,6 +26,8 @@ for (const name of [
   "BUZZ_TRACE_UPDATE_DEBUG",
   "BUZZ_TRACE_SELF_UPDATE_REEXEC",
   "NO_UPDATE_NOTIFIER",
+  "npm_config_registry",
+  "NPM_CONFIG_REGISTRY",
 ]) {
   delete process.env[name];
 }

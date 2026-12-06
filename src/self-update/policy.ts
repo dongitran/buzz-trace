@@ -34,22 +34,22 @@ const DEFAULT_CHECK_INTERVAL_MS = DEFAULT_CHECK_INTERVAL_MINUTES * MS_PER_MINUTE
 
 const FALSY_FLAGS: ReadonlySet<string> = new Set(["", "0", "false", "no", "off"]);
 
-const POLICY_VALUES: Readonly<Record<string, UpdatePolicyMode>> = {
-  on: "on",
-  "1": "on",
-  true: "on",
-  yes: "on",
-  auto: "on",
-  always: "on",
-  notify: "notify",
-  check: "notify",
-  off: "off",
-  "0": "off",
-  false: "off",
-  no: "off",
-  never: "off",
-  disabled: "off",
-};
+const POLICY_VALUES: ReadonlyMap<string, UpdatePolicyMode> = new Map([
+  ["on", "on"],
+  ["1", "on"],
+  ["true", "on"],
+  ["yes", "on"],
+  ["auto", "on"],
+  ["always", "on"],
+  ["notify", "notify"],
+  ["check", "notify"],
+  ["off", "off"],
+  ["0", "off"],
+  ["false", "off"],
+  ["no", "off"],
+  ["never", "off"],
+  ["disabled", "off"],
+]);
 
 /**
  * Parses a boolean-like environment flag where `undefined`, blank strings, `"0"`,
@@ -69,7 +69,7 @@ export function parsePolicy(raw: string | undefined): UpdatePolicyMode | undefin
   if (raw === undefined) {
     return undefined;
   }
-  return POLICY_VALUES[raw.trim().toLowerCase()];
+  return POLICY_VALUES.get(raw.trim().toLowerCase());
 }
 
 /**

@@ -1252,6 +1252,97 @@ describe("self-update reexec & orchestrator", () => {
         expect(line).not.toContain("\u202e");
       }
     });
+
+    it("uses injected env.HOME for .npmrc and state dir when homeDir is omitted without touching host os.homedir()", async () => {
+      const injectedHome = path.join(tmpDir, "isolated-env-home");
+      fs.mkdirSync(injectedHome, { recursive: true });
+      fs.writeFileSync(
+        path.join(injectedHome, ".npmrc"),
+        "registry=https://injected-run-home.example.com/\n",
+        "utf8",
+      );
+
+      const hostCacheDir = path.join(os.homedir(), ".cache", "buzz-trace");
+      const hostCacheExistedBefore = fs.existsSync(hostCacheDir);
+      const fetchedUrls: string[] = [];
+      const fetchImpl = vi.fn(async (url: string) => {
+        fetchedUrls.push(url);
+        return jsonResponse({ latest: "0.7.0" }, 200);
+      });
+
+      const outcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.7.0",
+        binName: "buzz-trace",
+        platform: "linux",
+        env: {
+          HOME: injectedHome,
+          BUZZ_TRACE_AUTO_UPDATE: "on",
+        },
+        now: () => new Date("2026-06-01T12:00:00.000Z"),
+        stderr: () => {},
+        detectLocationImpl: () => pnpmLocation("0.7.0"),
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      });
+
+      expect(outcome).toEqual({ kind: "current", latest: "0.7.0" });
+      expect(fetchedUrls).toEqual([
+        "https://injected-run-home.example.com/-/package/buzz-trace/dist-tags",
+      ]);
+
+      const expectedStatePath = path.join(
+        injectedHome,
+        ".cache",
+        "buzz-trace",
+        "update-state.json",
+      );
+      expect(fs.existsSync(expectedStatePath)).toBe(true);
+      expect(readUpdateState(expectedStatePath).latest).toBe("0.7.0");
+      if (!hostCacheExistedBefore) {
+        expect(fs.existsSync(hostCacheDir)).toBe(false);
+      }
+    });
+
+    it("returns failed on unexpected throws in manual mode while failing open to skipped in automatic mode", async () => {
+      const manualAfterFetch = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.7.0",
+        binName: "buzz-trace",
+        homeDir,
+        manual: true,
+        reexec: false,
+        env: baseEnv(),
+        stderr: () => {},
+        detectLocationImpl: () => pnpmLocation("0.7.0"),
+        fetchImpl: createFetchMock("0.7.1") as unknown as typeof fetch,
+        spawnImpl: createSpawnSuccess() as unknown as SpawnLike,
+        readVersionImpl: () => {
+          throw new Error("unexpected fs read crash");
+        },
+      });
+      expect(manualAfterFetch.kind).toBe("failed");
+      if (manualAfterFetch.kind === "failed") {
+        expect(manualAfterFetch.latest).toBe("0.7.1");
+        expect(manualAfterFetch.reason).toContain("unexpected self-update error: unexpected fs read crash");
+      }
+
+      const autoThrow = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: "0.7.0",
+        binName: "buzz-trace",
+        homeDir,
+        manual: false,
+        env: baseEnv(),
+        stderr: () => {},
+        detectLocationImpl: () => {
+          throw new Error("unexpected detect crash");
+        },
+      });
+      expect(autoThrow.kind).toBe("skipped");
+      if (autoThrow.kind === "skipped") {
+        expect(autoThrow.reason).toContain("unexpected self-update error: unexpected detect crash");
+      }
+    });
   });
 
   describe("runSelfUpdateCommand", () => {
@@ -1475,6 +1566,26 @@ describe("self-update reexec & orchestrator", () => {
       expect(fetchOffline).toHaveBeenCalledTimes(1);
       expect(offlineRes.report.result).toBe("failed");
       expect(offlineRes.output).toContain("result=failed");
+    });
+
+    it("non-check returns result=failed and exitCode=1 when an unexpected throw occurs during manual self-update", async () => {
+      const fetchImpl = createFetchMock("0.7.1");
+      const res = await runSelfUpdateCommand({
+        ...baseCommandOptions({
+          fetchImpl: fetchImpl as unknown as typeof fetch,
+          spawnImpl: createSpawnSuccess() as unknown as SpawnLike,
+          readVersionImpl: () => {
+            throw new Error("unexpected post-install crash");
+          },
+        }),
+      });
+
+      expect(res.exitCode).toBe(1);
+      expect(res.report.result).toBe("failed");
+      expect(res.report.reason).toContain(
+        "unexpected self-update error: unexpected post-install crash",
+      );
+      expect(res.output).toContain("result=failed");
     });
   });
 });

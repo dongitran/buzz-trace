@@ -91,6 +91,10 @@ describe("self-update registry client & package manager installer", () => {
         "https://registry.npmjs.org/\x00",
         "https://registry.npmjs.org/?token=1",
         "https://registry.npmjs.org/#frag",
+        "https://registry.npmjs.org/?",
+        "https://registry.npmjs.org/#",
+        "https://registry.npmjs.org?",
+        "https://registry.npmjs.org#",
       ];
 
       for (const raw of invalidUrls) {
@@ -245,6 +249,45 @@ describe("self-update registry client & package manager installer", () => {
           },
         }),
       ).toBe("https://fallback-npmrc.example.com");
+    });
+
+    it("prefers injected env.HOME / env.USERPROFILE over host os.homedir() when homeDir is omitted", () => {
+      const injectedHome = path.join(tmpDir, "injected-home");
+      fs.mkdirSync(injectedHome, { recursive: true });
+      fs.writeFileSync(
+        path.join(injectedHome, ".npmrc"),
+        "registry=https://injected-env.example.com/\n",
+        "utf8",
+      );
+
+      // Put a decoy .npmrc in the test process's os.homedir() to prove it is NOT read.
+      const hostNpmrc = path.join(os.homedir(), ".npmrc");
+      const hadHostNpmrc = fs.existsSync(hostNpmrc);
+      const prevHostNpmrc = hadHostNpmrc ? fs.readFileSync(hostNpmrc, "utf8") : undefined;
+      fs.writeFileSync(hostNpmrc, "registry=https://host-decoy.example.com/\n", "utf8");
+      try {
+        expect(
+          resolveRegistryUrl({
+            packageName: "buzz-trace",
+            env: { HOME: `  ${injectedHome}  ` },
+            platform: "linux",
+          }),
+        ).toBe("https://injected-env.example.com");
+
+        expect(
+          resolveRegistryUrl({
+            packageName: "buzz-trace",
+            env: { USERPROFILE: injectedHome, HOME: os.homedir() },
+            platform: "win32",
+          }),
+        ).toBe("https://injected-env.example.com");
+      } finally {
+        if (hadHostNpmrc && prevHostNpmrc !== undefined) {
+          fs.writeFileSync(hostNpmrc, prevHostNpmrc, "utf8");
+        } else {
+          fs.rmSync(hostNpmrc, { force: true });
+        }
+      }
     });
   });
 
@@ -462,6 +505,140 @@ describe("self-update registry client & package manager installer", () => {
 
       expect(res.ok).toBe(false);
       expect(fetchSlow).toHaveBeenCalledTimes(1);
+    });
+
+    it("follows valid HTTPS->HTTPS redirects (including signed CDN query strings) with manual redirect mode and shared AbortSignal", async () => {
+      const seenSignals: (AbortSignal | null | undefined)[] = [];
+      const seenRedirects: (RequestRedirect | undefined)[] = [];
+      const seenUrls: string[] = [];
+
+      const fetchMock = vi
+        .fn(async (url: string, init?: RequestInit) => {
+          seenUrls.push(url);
+          seenSignals.push(init?.signal);
+          seenRedirects.push(init?.redirect);
+          if (seenUrls.length === 1) {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                location: "https://cdn.example.com/dist-tags?token=abc&sig=xyz@1",
+              },
+            });
+          }
+          return new Response(JSON.stringify({ latest: "0.8.0" }), { status: 200 });
+        });
+
+      const res = await fetchLatestVersion({
+        packageName: "buzz-trace",
+        registryUrl: "https://registry.npmjs.org",
+        userAgent: "buzz-trace/0.6.0",
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+
+      expect(res).toEqual({ ok: true, latest: "0.8.0" });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(seenUrls).toEqual([
+        "https://registry.npmjs.org/-/package/buzz-trace/dist-tags",
+        "https://cdn.example.com/dist-tags?token=abc&sig=xyz@1",
+      ]);
+      expect(seenRedirects).toEqual(["manual", "manual"]);
+      expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
+      expect(seenSignals[1]).toBe(seenSignals[0]);
+    });
+
+    it("rejects HTTPS->remote HTTP downgrade redirects without following them", async () => {
+      const fetchMock = vi.fn(async () => {
+        return new Response(null, {
+          status: 301,
+          headers: { location: "http://evil.example.com/dist-tags" },
+        });
+      });
+
+      const res = await fetchLatestVersion({
+        packageName: "buzz-trace",
+        registryUrl: "https://registry.npmjs.org",
+        userAgent: "buzz-trace/0.6.0",
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toContain("disallowed redirect target");
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects redirects with embedded credentials or invalid response.url from custom fetchImpl", async () => {
+      for (const badLocation of [
+        "https://user:pass@cdn.example.com/dist-tags",
+        "https://@cdn.example.com/dist-tags",
+        "//user:pass@cdn.example.com/dist-tags",
+      ]) {
+        const fetchMock = vi.fn(async () => {
+          return new Response(null, {
+            status: 302,
+            headers: { location: badLocation },
+          });
+        });
+
+        const res = await fetchLatestVersion({
+          packageName: "buzz-trace",
+          registryUrl: "https://registry.npmjs.org",
+          userAgent: "buzz-trace/0.6.0",
+          fetchImpl: fetchMock as unknown as typeof fetch,
+        });
+
+        expect(res.ok, badLocation).toBe(false);
+        if (!res.ok) {
+          expect(res.reason).toContain("disallowed redirect target");
+          expect(res.reason).not.toContain("pass");
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      }
+
+      // Custom fetchImpl that ignored redirect: "manual" and followed to remote HTTP
+      const fetchFollowedHttp = vi.fn(async () => {
+        const response = new Response(JSON.stringify({ latest: "0.8.0" }), { status: 200 });
+        Object.defineProperty(response, "url", {
+          value: "http://evil.example.com/dist-tags",
+        });
+        return response;
+      });
+      const resFollowed = await fetchLatestVersion({
+        packageName: "buzz-trace",
+        registryUrl: "https://registry.npmjs.org",
+        userAgent: "buzz-trace/0.6.0",
+        fetchImpl: fetchFollowedHttp as unknown as typeof fetch,
+      });
+      expect(resFollowed.ok).toBe(false);
+      if (!resFollowed.ok) {
+        expect(resFollowed.reason).toContain("disallowed redirect target");
+      }
+    });
+
+    it("rejects redirect loops exceeding 5 hops", async () => {
+      let hop = 0;
+      const fetchMock = vi.fn(async () => {
+        hop += 1;
+        return new Response(null, {
+          status: 307,
+          headers: { location: `https://registry.npmjs.org/hop/${String(hop)}` },
+        });
+      });
+
+      const res = await fetchLatestVersion({
+        packageName: "buzz-trace",
+        registryUrl: "https://registry.npmjs.org",
+        userAgent: "buzz-trace/0.6.0",
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toContain("too many redirects");
+      }
+      // Initial request + 5 redirects = 6 fetches before rejecting the 6th redirect response
+      expect(fetchMock).toHaveBeenCalledTimes(6);
     });
   });
 
@@ -693,6 +870,7 @@ describe("self-update registry client & package manager installer", () => {
         file: "volta",
         args: ["install", "buzz-trace@0.7.1"],
         envOverrides: { npm_config_registry: "https://reg.example.com" },
+        stripEnvKeys: ["NPM_CONFIG_REGISTRY"],
       });
 
       for (const nonUpgradable of ["local", "npx", "unknown"] as const) {
@@ -732,6 +910,15 @@ describe("self-update registry client & package manager installer", () => {
       expect(manualInstallCommand("unknown", "buzz-trace", "0.7.1")).toBe(
         "npm install -g buzz-trace@0.7.1",
       );
+
+      const sanitized = manualInstallCommand(
+        "npm-global",
+        "buzz-trace\n\x1b[31m",
+        "0.7.1\u202e",
+      );
+      expect(sanitized).not.toContain("\n");
+      expect(sanitized).not.toContain("\x1b");
+      expect(sanitized).not.toContain("\u202e");
     });
   });
 
@@ -1052,6 +1239,75 @@ describe("self-update registry client & package manager installer", () => {
       expect(winEnv.NPM_CONFIG_REGISTRY).toBeUndefined();
       expect(winEnv.npm_config_registry).toBe("https://new.example.com");
       expect(winEnv.Path).toBe("C:\\Windows");
+    });
+
+    it("ignores late child 'error' emitted during post-exit stderr drain window after exit code 0", async () => {
+      const child = createFakeChild(6666);
+      const spawnMock = vi.fn(() => {
+        queueMicrotask(() => {
+          child.emit("exit", 0, null);
+          setTimeout(() => {
+            child.emit("error", new Error("late post-exit stream error"));
+            child.stderr.end();
+          }, 20);
+        });
+        return child;
+      });
+
+      const outcome = await runInstall(
+        { file: "npm", args: ["install"] },
+        {
+          timeoutMs: 5_000,
+          spawnImpl: spawnMock as unknown as SpawnLike,
+        },
+      );
+
+      expect(outcome).toEqual({
+        ok: true,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+      });
+    });
+
+    it("strips uppercase NPM_CONFIG_REGISTRY on POSIX for volta install commands", async () => {
+      const voltaCmd = buildInstallCommand({
+        location: {
+          kind: "volta",
+          binPath: "/home/u/.volta/bin/buzz-trace",
+          prefix: "/home/u/.volta",
+          writable: true,
+        },
+        packageName: "buzz-trace",
+        version: "0.7.1",
+        registryUrl: "https://reg.example.com",
+      });
+      expect(voltaCmd).toBeDefined();
+
+      const child = createFakeChild(7777);
+      let capturedEnv: Record<string, string | undefined> = {};
+      const spawnMock = vi.fn((_f: string, _a: readonly string[], opts: Record<string, unknown>) => {
+        capturedEnv = opts.env as Record<string, string | undefined>;
+        queueMicrotask(() => {
+          child.stderr.end();
+          child.emit("exit", 0, null);
+        });
+        return child;
+      });
+
+      const outcome = await runInstall(voltaCmd!, {
+        platform: "linux",
+        env: {
+          PATH: "/usr/bin",
+          NPM_CONFIG_REGISTRY: "https://stale-upper.example.com",
+          npm_config_registry: "https://stale-lower.example.com",
+        },
+        spawnImpl: spawnMock as unknown as SpawnLike,
+      });
+
+      expect(outcome.ok).toBe(true);
+      expect(capturedEnv.NPM_CONFIG_REGISTRY).toBeUndefined();
+      expect(capturedEnv.npm_config_registry).toBe("https://reg.example.com");
     });
   });
 });

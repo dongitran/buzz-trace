@@ -192,13 +192,20 @@ describe("CLI self-update integration", () => {
 
   it("triggers zero fetch calls on normal CLI command in Vitest (VITEST=true)", async () => {
     expect(process.env.VITEST).toBe("true");
+    const expectedVersion = readPackageVersionFromDisk();
+    const fakeBin = createFakeNpmGlobalBin(tmpDir, expectedVersion);
+    const stateDir = path.join(tmpDir, "state-vitest");
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
+    vi.stubEnv("BUZZ_TRACE_STATE_DIR", stateDir);
 
     const targetDir = path.join(tmpDir, "skills", "buzz-trace");
-    const code = await main(["install-skill", "--dry-run", "--target", targetDir]);
+    const code = await withArgv1(fakeBin, () =>
+      main(["install-skill", "--dry-run", "--target", targetDir]),
+    );
     expect(code).toBe(0);
     expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fs.existsSync(stateDir)).toBe(false);
   });
 
   it("runs pre-command update check on known command when BUZZ_TRACE_AUTO_UPDATE=on", async () => {
@@ -244,6 +251,45 @@ describe("CLI self-update integration", () => {
     expect(code).toBe(1);
     expect(err.join("\n")).toContain("Unknown command: not-a-cmd");
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("fails open and still runs the CLI command if runSelfUpdate throws unexpectedly", async () => {
+    const stderrChunks: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    });
+
+    vi.resetModules();
+    vi.doMock("../src/self-update/index.js", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("../src/self-update/index.js")>();
+      return {
+        ...actual,
+        runSelfUpdate: async () => {
+          throw new Error("boom\n\x1b[31mhook-crash\x1b[0m");
+        },
+      };
+    });
+
+    try {
+      const { main: mockedMain } = await import("../src/cli.js");
+      const targetDir = path.join(tmpDir, "skills-hook-throw", "buzz-trace");
+
+      // Default: silent fail-open
+      const code1 = await mockedMain(["install-skill", "--dry-run", "--target", targetDir]);
+      expect(code1).toBe(0);
+      expect(stderrChunks).toEqual([]);
+
+      // Debug mode: sanitized single-line stderr notice, still fails open
+      vi.stubEnv("BUZZ_TRACE_UPDATE_DEBUG", "1");
+      const code2 = await mockedMain(["install-skill", "--dry-run", "--target", targetDir]);
+      expect(code2).toBe(0);
+      expect(stderrChunks.join("")).toContain("[self-update] unexpected hook error: boom");
+      expect(stderrChunks.join("")).not.toContain("\x1b");
+    } finally {
+      vi.doUnmock("../src/self-update/index.js");
+      vi.resetModules();
+    }
   });
 
   it("re-exports self-update API from src/index.ts", () => {

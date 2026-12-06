@@ -638,5 +638,71 @@ describe("self-update state store & lock", () => {
         vi.resetModules();
       }
     });
+
+    it("restores a contender's valid lock when replacing a corrupt tokenless lock even with ino === 0", async () => {
+      const lockDir = path.join(tmpDir, "toctou-corrupt-race");
+      const lockPath = path.join(lockDir, "update.lock");
+      const winnerAt = new Date("2026-12-06T12:15:00.000Z");
+
+      fs.mkdirSync(lockDir, { recursive: true });
+      fs.writeFileSync(lockPath, "{truncated", "utf8");
+      const oldTime = new Date(winnerAt.getTime() - DEFAULT_LOCK_STALE_MS - 1_000);
+      fs.utimesSync(lockPath, oldTime, oldTime);
+
+      vi.resetModules();
+      let injectedWinner = false;
+      vi.doMock("node:fs", async (importOriginal) => {
+        const actual = await importOriginal<typeof import("node:fs")>();
+        return {
+          ...actual,
+          lstatSync: (p: fs.PathLike) => {
+            const stat = actual.lstatSync(p);
+            if (String(p) === lockPath || String(p).startsWith(`${lockPath}.stale.`)) {
+              return new Proxy(stat, {
+                get(target, prop, receiver) {
+                  if (prop === "ino") {
+                    return 0;
+                  }
+                  const val = Reflect.get(target, prop, receiver);
+                  return typeof val === "function" ? val.bind(target) : val;
+                },
+              });
+            }
+            return stat;
+          },
+          renameSync: (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+            if (!injectedWinner && String(oldPath) === lockPath) {
+              injectedWinner = true;
+              actual.unlinkSync(lockPath);
+              actual.writeFileSync(
+                lockPath,
+                JSON.stringify({
+                  pid: process.pid,
+                  token: "fresh-winner-token",
+                  at: winnerAt.toISOString(),
+                }),
+                "utf8",
+              );
+            }
+            return actual.renameSync(oldPath, newPath);
+          },
+        };
+      });
+
+      try {
+        const mockedState = await import("../src/self-update/state.js");
+        const res = mockedState.acquireUpdateLock(lockPath, {
+          now: winnerAt,
+          isPidAliveImpl: (pid) => pid === process.pid,
+        });
+        expect(res.status).toBe("busy");
+        expect(fs.readdirSync(lockDir)).toEqual(["update.lock"]);
+        const remaining = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { token: string };
+        expect(remaining.token).toBe("fresh-winner-token");
+      } finally {
+        vi.doUnmock("node:fs");
+        vi.resetModules();
+      }
+    });
   });
 });

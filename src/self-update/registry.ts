@@ -16,7 +16,39 @@ export type RegistryCheckResult =
   | { readonly ok: false; readonly reason: string; readonly status?: number };
 
 const FALLBACK_HTTP_STATUSES = new Set([404, 405, 501]);
+const REDIRECT_HTTP_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function readTrimmedNonEmpty(value: string | undefined): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveHomeDir(
+  explicitHomeDir: string | undefined,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string {
+  if (explicitHomeDir !== undefined) {
+    return explicitHomeDir;
+  }
+  const envHome =
+    platform === "win32"
+      ? (readTrimmedNonEmpty(env.USERPROFILE) ?? readTrimmedNonEmpty(env.HOME))
+      : readTrimmedNonEmpty(env.HOME);
+  if (envHome !== undefined) {
+    return envHome;
+  }
+  try {
+    return os.homedir();
+  } catch {
+    return os.tmpdir();
+  }
+}
 
 function hasControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -30,13 +62,68 @@ function hasControlChar(text: string): boolean {
 
 function hasAuthorityAtSign(rawUrl: string): boolean {
   const schemeEnd = rawUrl.indexOf("://");
-  if (schemeEnd === -1) {
+  const rest =
+    schemeEnd !== -1
+      ? rawUrl.slice(schemeEnd + 3)
+      : rawUrl.startsWith("//")
+        ? rawUrl.slice(2)
+        : undefined;
+  if (rest === undefined) {
     return false;
   }
-  const rest = rawUrl.slice(schemeEnd + 3);
   const pathStart = rest.search(/[/?#]/);
   const authority = pathStart === -1 ? rest : rest.slice(0, pathStart);
   return authority.includes("@");
+}
+
+function validateFetchTargetUrl(rawUrl: string, baseUrl?: string): string | undefined {
+  if (typeof rawUrl !== "string" || hasControlChar(rawUrl)) {
+    return undefined;
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || hasAuthorityAtSign(trimmed)) {
+    return undefined;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = baseUrl !== undefined ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+
+  if (hasControlChar(parsed.href) || hasAuthorityAtSign(parsed.href)) {
+    return undefined;
+  }
+
+  if (parsed.protocol === "http:") {
+    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return undefined;
+    }
+  } else if (parsed.protocol !== "https:") {
+    return undefined;
+  }
+
+  if (parsed.hostname.length === 0 || parsed.username !== "" || parsed.password !== "") {
+    return undefined;
+  }
+
+  return parsed.href;
+}
+
+function formatDisallowedRedirectReason(rawUrl: string, baseUrl?: string): string {
+  if (hasAuthorityAtSign(rawUrl)) {
+    return "disallowed redirect target (credentials not allowed)";
+  }
+  try {
+    const parsed = baseUrl !== undefined ? new URL(rawUrl, baseUrl) : new URL(rawUrl);
+    if (parsed.username !== "" || parsed.password !== "") {
+      return "disallowed redirect target (credentials not allowed)";
+    }
+  } catch {
+    // Fall through to sanitized URL reason
+  }
+  return sanitizeSingleLine(`disallowed redirect target: ${rawUrl}`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -85,7 +172,9 @@ export function normalizeRegistryUrl(raw: string): string | undefined {
     trimmed.length === 0 ||
     /\s/.test(trimmed) ||
     hasControlChar(trimmed) ||
-    hasAuthorityAtSign(trimmed)
+    hasAuthorityAtSign(trimmed) ||
+    trimmed.includes("?") ||
+    trimmed.includes("#")
   ) {
     return undefined;
   }
@@ -110,7 +199,9 @@ export function normalizeRegistryUrl(raw: string): string | undefined {
     parsed.username !== "" ||
     parsed.password !== "" ||
     parsed.search !== "" ||
-    parsed.hash !== ""
+    parsed.hash !== "" ||
+    parsed.href.includes("?") ||
+    parsed.href.includes("#")
   ) {
     return undefined;
   }
@@ -179,6 +270,7 @@ export function resolveRegistryUrl(options: {
   readonly packageName: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly homeDir?: string;
+  readonly platform?: NodeJS.Platform;
   readonly readFile?: (p: string) => string;
 }): string {
   const env = options.env ?? process.env;
@@ -196,7 +288,8 @@ export function resolveRegistryUrl(options: {
     }
   }
 
-  const homeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const homeDir = resolveHomeDir(options.homeDir, env, platform);
   const npmrc = readUserNpmrc(homeDir, options.readFile);
   const scope = extractPackageScope(options.packageName);
   const npmrcCandidates: (string | undefined)[] = [];
@@ -234,43 +327,84 @@ async function fetchJson(
   userAgent: string,
   timeoutMs: number,
 ): Promise<JsonFetchResult> {
-  let response: Response;
-  try {
-    response = await fetchImpl(url, {
-      headers: {
-        Accept: accept,
-        "User-Agent": userAgent,
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: "follow",
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      reason: sanitizeSingleLine(`${msg} (${url})`),
-    };
-  }
+  const signal = AbortSignal.timeout(timeoutMs);
+  let currentUrl = url;
 
-  if (!response.ok) {
-    void response.body?.cancel?.().catch(() => {});
-    return {
-      ok: false,
-      status: response.status,
-      reason: sanitizeSingleLine(`HTTP ${String(response.status)} from ${url}`),
-    };
-  }
+  for (let redirectCount = 0; ; redirectCount++) {
+    let response: Response;
+    try {
+      response = await fetchImpl(currentUrl, {
+        headers: {
+          Accept: accept,
+          "User-Agent": userAgent,
+        },
+        signal,
+        redirect: "manual",
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        reason: sanitizeSingleLine(`${msg} (${currentUrl})`),
+      };
+    }
 
-  try {
-    const body: unknown = await response.json();
-    return { ok: true, body };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      status: response.status,
-      reason: sanitizeSingleLine(`invalid JSON from ${url}: ${msg}`),
-    };
+    if (
+      typeof response.url === "string" &&
+      response.url.length > 0 &&
+      validateFetchTargetUrl(response.url) === undefined
+    ) {
+      void response.body?.cancel?.().catch(() => {});
+      return {
+        ok: false,
+        reason: formatDisallowedRedirectReason(response.url),
+      };
+    }
+
+    if (REDIRECT_HTTP_STATUSES.has(response.status)) {
+      const location = response.headers.get("location");
+      if (location !== null) {
+        void response.body?.cancel?.().catch(() => {});
+        if (redirectCount >= MAX_REDIRECTS) {
+          return {
+            ok: false,
+            reason: sanitizeSingleLine(
+              `too many redirects (max ${String(MAX_REDIRECTS)}) from ${currentUrl}`,
+            ),
+          };
+        }
+        const nextUrl = validateFetchTargetUrl(location, currentUrl);
+        if (nextUrl === undefined) {
+          return {
+            ok: false,
+            reason: formatDisallowedRedirectReason(location, currentUrl),
+          };
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+    }
+
+    if (!response.ok) {
+      void response.body?.cancel?.().catch(() => {});
+      return {
+        ok: false,
+        status: response.status,
+        reason: sanitizeSingleLine(`HTTP ${String(response.status)} from ${currentUrl}`),
+      };
+    }
+
+    try {
+      const body: unknown = await response.json();
+      return { ok: true, body };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: response.status,
+        reason: sanitizeSingleLine(`invalid JSON from ${currentUrl}: ${msg}`),
+      };
+    }
   }
 }
 

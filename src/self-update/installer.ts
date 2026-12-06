@@ -152,21 +152,28 @@ export function manualInstallCommand(
   version: string,
 ): string {
   const spec = `${packageName}@${version}`;
+  let command: string;
   switch (kind) {
     case "pnpm-global":
-      return `pnpm add -g ${spec}`;
+      command = `pnpm add -g ${spec}`;
+      break;
     case "yarn-global":
-      return `yarn global add ${spec}`;
+      command = `yarn global add ${spec}`;
+      break;
     case "bun-global":
-      return `bun add -g ${spec}`;
+      command = `bun add -g ${spec}`;
+      break;
     case "volta":
-      return `volta install ${spec}`;
+      command = `volta install ${spec}`;
+      break;
     case "npm-global":
     case "npx":
     case "local":
     case "unknown":
-      return `npm install -g ${spec}`;
+      command = `npm install -g ${spec}`;
+      break;
   }
+  return sanitizeSingleLine(command);
 }
 
 /**
@@ -258,6 +265,7 @@ export function buildInstallCommand(options: {
         file: "volta",
         args: ["install", spec],
         envOverrides: { npm_config_registry: registryUrl },
+        stripEnvKeys: ["NPM_CONFIG_REGISTRY"],
       };
     case "npx":
     case "local":
@@ -269,7 +277,7 @@ export function buildInstallCommand(options: {
 /**
  * Executes an `InstallCommand` without a shell, ignoring stdin/stdout to prevent pipe deadlocks,
  * capturing a bounded tail of stderr, killing the process group on timeout, and settling on
- * process `"exit"` with a brief unref'd stderr drain so grandchildren cannot hang the CLI.
+ * process `"exit"` with a brief stderr drain so grandchildren cannot hang the CLI.
  */
 export function runInstall(
   command: InstallCommand,
@@ -465,7 +473,7 @@ export function runInstall(
     };
 
     const onChildError = (err: Error): void => {
-      if (settled) {
+      if (settled || exited) {
         return;
       }
       settled = true;
@@ -497,7 +505,6 @@ export function runInstall(
         drainTimer = undefined;
         finish();
       }, STDERR_DRAIN_MS);
-      drainTimer.unref?.();
     };
 
     if (child.stderr !== null && child.stderr !== undefined) {

@@ -69,7 +69,7 @@ function cleanAbsoluteEnvDir(
   if (trimmed === "" || !pathMod.isAbsolute(trimmed)) {
     return undefined;
   }
-  return pathMod.normalize(trimmed);
+  return pathMod.resolve(trimmed);
 }
 
 function relativeNormalized(

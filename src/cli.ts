@@ -14,7 +14,13 @@ import { Config, ConfigOptions } from "./config.js";
 import { ThreadAggregator, AnomalyDetector, ThreadQueryEngine, TraceDiffer, ContextSummarizer, TranscriptBuilder, extractDialogue, CallsBuilder } from "./engine/index.js";
 import { JsonRenderer, MarkdownRenderer, TerminalRenderer, TranscriptRenderer, CallsRenderer } from "./formatters/index.js";
 import { ThreadTelemetry } from "./models.js";
-import { readPackageMetadata, runSelfUpdate, runSelfUpdateCommand } from "./self-update/index.js";
+import {
+  isTruthyFlag,
+  readPackageMetadata,
+  runSelfUpdate,
+  runSelfUpdateCommand,
+  sanitizeSingleLine,
+} from "./self-update/index.js";
 
 const PKG_META = readPackageMetadata(import.meta.url, "buzz-trace");
 const VERSION = PKG_META.version;
@@ -839,17 +845,26 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   };
 
   if (KNOWN_COMMANDS.has(command) && command !== "self-update") {
-    const outcome = await runSelfUpdate({
-      packageName: "buzz-trace",
-      currentVersion: VERSION,
-      binName: "buzz-trace",
-      command,
-      argv,
-      noUpdateFlag: values["no-update"],
-      quiet: isJsonPreferred,
-    });
-    if (outcome.kind === "updated" && outcome.reexeced) {
-      return outcome.exitCode ?? 0;
+    try {
+      const outcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: VERSION,
+        binName: "buzz-trace",
+        command,
+        argv,
+        noUpdateFlag: values["no-update"],
+        quiet: isJsonPreferred,
+      });
+      if (outcome.kind === "updated" && outcome.reexeced) {
+        return outcome.exitCode ?? 0;
+      }
+    } catch (err) {
+      if (isTruthyFlag(process.env.BUZZ_TRACE_UPDATE_DEBUG)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(
+          `${sanitizeSingleLine(`[self-update] unexpected hook error: ${msg}`)}\n`,
+        );
+      }
     }
   }
 

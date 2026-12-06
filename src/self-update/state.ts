@@ -412,6 +412,13 @@ function isSameRenamedLock(
       return false;
     }
   }
+  try {
+    if (parseLockRecord(fs.readFileSync(stalePath, "utf8"))?.token !== undefined) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
   if (origIno !== 0) {
     try {
       return fs.lstatSync(stalePath).ino === origIno;

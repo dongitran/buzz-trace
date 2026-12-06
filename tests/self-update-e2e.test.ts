@@ -274,8 +274,15 @@ async function packStubTarball(workDir: string, version: string): Promise<Buffer
 describe("self-update real local-registry E2E suite", () => {
   let tmpRoot = "";
   let compiledDistDir = "";
-  let registry: FakeNpmRegistry;
+  let registry: FakeNpmRegistry | undefined;
   let caseCounter = 0;
+
+  function getRegistry(): FakeNpmRegistry {
+    if (registry === undefined) {
+      throw new Error("FakeNpmRegistry was not initialized in beforeAll");
+    }
+    return registry;
+  }
 
   function installFakeGlobalPrefix(version: string): FakePrefixInstall {
     caseCounter += 1;
@@ -365,7 +372,7 @@ describe("self-update real local-registry E2E suite", () => {
       env.HOME = homeDir;
       env.USERPROFILE = homeDir;
       env.BUZZ_TRACE_STATE_DIR = stateDir;
-      env.BUZZ_TRACE_NPM_REGISTRY = registry.url;
+      env.BUZZ_TRACE_NPM_REGISTRY = getRegistry().url;
       env.BUZZ_TRACE_AUTO_UPDATE = "on";
       env.npm_config_cache = npmCacheDir;
 
@@ -404,14 +411,18 @@ describe("self-update real local-registry E2E suite", () => {
       packStubTarball(tmpRoot, "1.0.0"),
     ]);
 
-    registry = new FakeNpmRegistry({ packageName: "buzz-trace", initialLatest: "0.7.1" });
-    registry.registerVersion("0.7.1", tarball071);
-    registry.registerVersion("1.0.0", tarball100);
-    await registry.start();
-  }, 60_000);
+    const activeRegistry = new FakeNpmRegistry({
+      packageName: "buzz-trace",
+      initialLatest: "0.7.1",
+    });
+    activeRegistry.registerVersion("0.7.1", tarball071);
+    activeRegistry.registerVersion("1.0.0", tarball100);
+    registry = activeRegistry;
+    await activeRegistry.start();
+  }, 90_000);
 
   beforeEach(() => {
-    registry.reset("0.7.1");
+    getRegistry().reset("0.7.1");
   });
 
   afterAll(async () => {
@@ -424,7 +435,8 @@ describe("self-update real local-registry E2E suite", () => {
   });
 
   it("1. performs full auto-update via real npm install -g and re-execs onto 0.7.1 preserving argv and exit code", async () => {
-    registry.setLatest("0.7.1");
+    const activeRegistry = getRegistry();
+    activeRegistry.setLatest("0.7.1");
     const ctx = createTestContext("0.7.0");
 
     const args = ["install-skill", "--dry-run", "--", "--exit7"];
@@ -454,12 +466,12 @@ describe("self-update real local-registry E2E suite", () => {
     expect(savedState.lastInstall?.version).toBe("0.7.1");
     expect(savedState.lastInstall?.ok).toBe(true);
 
-    expect(registry.requests.some((r) => r.url === "/-/package/buzz-trace/dist-tags")).toBe(true);
-    expect(registry.requests.some((r) => r.url === "/tarballs/0.7.1.tgz")).toBe(true);
+    expect(activeRegistry.requests.some((r) => r.url === "/-/package/buzz-trace/dist-tags")).toBe(true);
+    expect(activeRegistry.requests.some((r) => r.url === "/tarballs/0.7.1.tgz")).toBe(true);
   }, 45_000);
 
   it("2. updates and re-execs silently in quiet --json mode with empty stderr and pure JSON stdout", async () => {
-    registry.setLatest("0.7.1");
+    getRegistry().setLatest("0.7.1");
     const ctx = createTestContext("0.7.0");
 
     const args = ["install-skill", "--dry-run", "--json"];
@@ -478,7 +490,8 @@ describe("self-update real local-registry E2E suite", () => {
   }, 45_000);
 
   it("3. skips immediately on fast-path flags/env with 0 registry requests and without creating state dir", async () => {
-    registry.setLatest("0.7.1");
+    const activeRegistry = getRegistry();
+    activeRegistry.setLatest("0.7.1");
 
     const cases: ReadonlyArray<{
       readonly label: string;
@@ -519,7 +532,7 @@ describe("self-update real local-registry E2E suite", () => {
     ];
 
     for (const c of cases) {
-      registry.clearRequests();
+      activeRegistry.clearRequests();
       const ctx = createTestContext("0.7.0");
 
       const res = await ctx.runCli(c.args, c.env);
@@ -527,33 +540,35 @@ describe("self-update real local-registry E2E suite", () => {
       expect(res.exitCode, `${c.label} exitCode`).toBe(0);
       expect(res.stderr, `${c.label} stderr`).toBe("");
       expect(res.stdout, `${c.label} stdout`).toContain(c.expectedStdout);
-      expect(registry.requests, `${c.label} registry requests`).toHaveLength(0);
+      expect(activeRegistry.requests, `${c.label} registry requests`).toHaveLength(0);
       expect(fs.existsSync(ctx.stateDir), `${c.label} stateDir exists`).toBe(false);
       expect(ctx.prefixInstall.readInstalledVersion(), `${c.label} installed version`).toBe("0.7.0");
     }
   }, 20_000);
 
   it("4. uses cached up-to-date result within TTL and makes 0 registry requests on the second run", async () => {
-    registry.setLatest("0.7.0");
+    const activeRegistry = getRegistry();
+    activeRegistry.setLatest("0.7.0");
     const ctx = createTestContext("0.7.0");
 
     const first = await ctx.runCli(["install-skill", "--dry-run"]);
     expect(first.exitCode).toBe(0);
     expect(first.stderr).toBe("");
     expect(first.stdout).toContain("[dry-run]");
-    expect(registry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
+    expect(activeRegistry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
 
-    registry.clearRequests();
+    activeRegistry.clearRequests();
 
     const second = await ctx.runCli(["install-skill", "--dry-run"]);
     expect(second.exitCode).toBe(0);
     expect(second.stderr).toBe("");
     expect(second.stdout).toContain("[dry-run]");
-    expect(registry.requests).toHaveLength(0);
+    expect(activeRegistry.requests).toHaveLength(0);
     expect(ctx.prefixInstall.readInstalledVersion()).toBe("0.7.0");
   }, 20_000);
 
   it("5. guards against futile offline installs when expired cache points to 0.7.1 and registry fails", async () => {
+    const activeRegistry = getRegistry();
     const ctx = createTestContext("0.7.0");
     fs.mkdirSync(ctx.stateDir, { recursive: true });
     fs.writeFileSync(
@@ -566,7 +581,7 @@ describe("self-update real local-registry E2E suite", () => {
       "utf8",
     );
 
-    registry.statusCode = 503;
+    activeRegistry.statusCode = 503;
     const beforeMs = Date.now();
     const res = await ctx.runCli(["install-skill", "--dry-run"]);
 
@@ -574,7 +589,7 @@ describe("self-update real local-registry E2E suite", () => {
     expect(res.stderr).toBe("");
     expect(res.stdout).toContain("[dry-run]");
     expect(ctx.prefixInstall.readInstalledVersion()).toBe("0.7.0");
-    expect(registry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
+    expect(activeRegistry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
 
     const savedState = JSON.parse(
       fs.readFileSync(path.join(ctx.stateDir, "update-state.json"), "utf8"),
@@ -587,11 +602,11 @@ describe("self-update real local-registry E2E suite", () => {
     expect(savedState.lastFailureReason).toContain("503");
 
     // Subsequent run within failure backoff skips registry completely even if registry recovers.
-    registry.reset("0.7.1");
+    activeRegistry.reset("0.7.1");
     const second = await ctx.runCli(["install-skill", "--dry-run"]);
     expect(second.exitCode).toBe(0);
     expect(second.stderr).toBe("");
-    expect(registry.requests).toHaveLength(0);
+    expect(activeRegistry.requests).toHaveLength(0);
     expect(ctx.prefixInstall.readInstalledVersion()).toBe("0.7.0");
 
     // Also verify when the registry server is completely shut down (unreachable loopback port).
@@ -630,7 +645,8 @@ describe("self-update real local-registry E2E suite", () => {
   }, 20_000);
 
   it("6. gates major upgrades in automatic mode and installs 1.0.0 via manual self-update --json with 1 dist-tags request", async () => {
-    registry.setLatest("1.0.0");
+    const activeRegistry = getRegistry();
+    activeRegistry.setLatest("1.0.0");
     const ctx = createTestContext("0.7.0");
 
     // Automatic run notifies on stderr and stays on 0.7.0.
@@ -640,10 +656,10 @@ describe("self-update real local-registry E2E suite", () => {
     expect(autoRun.stderr).toContain("Major update available for buzz-trace: 0.7.0 -> 1.0.0.");
     expect(autoRun.stderr).toContain('Run "buzz-trace self-update" to upgrade.');
     expect(ctx.prefixInstall.readInstalledVersion()).toBe("0.7.0");
-    expect(registry.requests.some((r) => r.url.startsWith("/tarballs/"))).toBe(false);
+    expect(activeRegistry.requests.some((r) => r.url.startsWith("/tarballs/"))).toBe(false);
 
     // Manual self-update --json installs 1.0.0 with exactly 1 dist-tags request.
-    registry.clearRequests();
+    activeRegistry.clearRequests();
     const manualRun = await ctx.runCli(["self-update", "--json"]);
     expect(manualRun.exitCode).toBe(0);
     expect(manualRun.stderr).toBe("");
@@ -673,11 +689,11 @@ describe("self-update real local-registry E2E suite", () => {
 
     expect(ctx.prefixInstall.readInstalledVersion()).toBe("1.0.0");
 
-    const distTagRequests = registry.requests.filter(
+    const distTagRequests = activeRegistry.requests.filter(
       (r) => r.url === "/-/package/buzz-trace/dist-tags",
     );
     expect(distTagRequests).toHaveLength(1);
-    expect(registry.requests.some((r) => r.url === "/tarballs/1.0.0.tgz")).toBe(true);
+    expect(activeRegistry.requests.some((r) => r.url === "/tarballs/1.0.0.tgz")).toBe(true);
 
     // Invoking the prefix binary now executes the newly installed 1.0.0 binary.
     const postRun = await ctx.runCli(["--version"]);
@@ -687,14 +703,15 @@ describe("self-update real local-registry E2E suite", () => {
   }, 45_000);
 
   it("7. runs manual self-update --check --json with exactly 1 registry request without installing", async () => {
-    registry.setLatest("0.7.1");
+    const activeRegistry = getRegistry();
+    activeRegistry.setLatest("0.7.1");
     const ctx = createTestContext("0.7.0");
 
     const res = await ctx.runCli(["self-update", "--check", "--json"]);
 
     expect(res.exitCode).toBe(0);
     expect(res.stderr).toBe("");
-    expect(registry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
+    expect(activeRegistry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
 
     const report = JSON.parse(res.stdout.trim()) as {
       package: string;
@@ -716,7 +733,8 @@ describe("self-update real local-registry E2E suite", () => {
   }, 20_000);
 
   it("8. skips automatic install immediately when a live-PID update lock exists", async () => {
-    registry.setLatest("0.7.1");
+    const activeRegistry = getRegistry();
+    activeRegistry.setLatest("0.7.1");
     const ctx = createTestContext("0.7.0");
 
     fs.mkdirSync(ctx.stateDir, { recursive: true });
@@ -734,20 +752,21 @@ describe("self-update real local-registry E2E suite", () => {
     expect(res.stderr).toBe("");
     expect(res.stdout).toContain("[dry-run]");
     expect(ctx.prefixInstall.readInstalledVersion()).toBe("0.7.0");
-    expect(registry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
+    expect(activeRegistry.requests).toEqual([{ method: "GET", url: "/-/package/buzz-trace/dist-tags" }]);
     expect(fs.readFileSync(lockPath, "utf8")).toBe(lockBody);
   }, 20_000);
 
   it("9. falls back from dist-tags 404 to abbreviated packument in real CLI process", async () => {
-    registry.setLatest("0.7.1");
-    registry.distTagsStatus = 404;
+    const activeRegistry = getRegistry();
+    activeRegistry.setLatest("0.7.1");
+    activeRegistry.distTagsStatus = 404;
     const ctx = createTestContext("0.7.0");
 
     const res = await ctx.runCli(["self-update", "--check", "--json"]);
 
     expect(res.exitCode).toBe(0);
     expect(res.stderr).toBe("");
-    expect(registry.requests).toEqual([
+    expect(activeRegistry.requests).toEqual([
       { method: "GET", url: "/-/package/buzz-trace/dist-tags" },
       { method: "GET", url: "/buzz-trace" },
     ]);

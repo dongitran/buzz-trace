@@ -147,14 +147,33 @@ function getCurrentTime(nowOption: Date | (() => Date) | undefined): Date {
   return Number.isFinite(date.getTime()) ? date : new Date();
 }
 
-function resolveHomeDir(explicitHomeDir: string | undefined, env: NodeJS.ProcessEnv): string {
+function readTrimmedNonEmpty(value: string | undefined): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function resolveHomeDir(
+  explicitHomeDir: string | undefined,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string {
   if (explicitHomeDir !== undefined) {
     return explicitHomeDir;
+  }
+  const envHome =
+    platform === "win32"
+      ? (readTrimmedNonEmpty(env.USERPROFILE) ?? readTrimmedNonEmpty(env.HOME))
+      : readTrimmedNonEmpty(env.HOME);
+  if (envHome !== undefined) {
+    return envHome;
   }
   try {
     return os.homedir();
   } catch {
-    return env.HOME ?? env.USERPROFILE ?? os.tmpdir();
+    return os.tmpdir();
   }
 }
 
@@ -292,6 +311,7 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
     return { kind: "skipped", reason: earlySkip.reason };
   }
 
+  let resolvedLatest = "";
   try {
     if (parseSemver(options.currentVersion) === undefined) {
       const reason = sanitizeSingleLine(`invalid current version: ${options.currentVersion}`);
@@ -325,7 +345,7 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
     }
 
     // Step 2: Load state, check failure backoff & TTL cache, or query registry.
-    const homeDir = resolveHomeDir(options.homeDir, env);
+    const homeDir = resolveHomeDir(options.homeDir, env, platform);
     const statePaths = resolveStatePaths(env, homeDir);
     const nowDate = getCurrentTime(options.now);
     const nowMs = nowDate.getTime();
@@ -339,6 +359,7 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
           packageName: options.packageName,
           env,
           homeDir,
+          platform,
         });
       }
       return resolvedRegistryUrl;
@@ -428,6 +449,8 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
         latest = applied;
       }
     }
+
+    resolvedLatest = latest;
 
     // Step 3: Compare candidate release with currently running version.
     if (!isNewerStableRelease(latest, options.currentVersion)) {
@@ -666,7 +689,9 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
     const msg = err instanceof Error ? err.message : String(err);
     const reason = sanitizeSingleLine(`unexpected self-update error: ${msg}`);
     logDebug(reason);
-    return { kind: "skipped", reason };
+    return manual
+      ? { kind: "failed", latest: resolvedLatest, reason }
+      : { kind: "skipped", reason };
   }
 }
 
@@ -679,7 +704,7 @@ export async function runSelfUpdateCommand(
 ): Promise<SelfUpdateCommandResult> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const homeDir = resolveHomeDir(options.homeDir, env);
+  const homeDir = resolveHomeDir(options.homeDir, env, platform);
   const binPath = options.binPath ?? process.argv[1] ?? "";
   const checkOnly = options.checkOnly ?? false;
   const detectLocation = options.detectLocationImpl ?? detectInstallLocation;
@@ -701,6 +726,7 @@ export async function runSelfUpdateCommand(
     packageName: options.packageName,
     env,
     homeDir,
+    platform,
   });
 
   const rawRegistryResult: RegistryCheckResult =
