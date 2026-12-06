@@ -354,13 +354,13 @@ buzz-trace install-skill --dry-run
 
 ## Self-Update & Auto-Update Controls
 
-`buzz-trace` checks npm before operational commands (when installed globally and writable via `npm`, `pnpm`, `yarn`, `bun`, or `volta`), applies same-major stable updates automatically, and re-execs the command with `BUZZ_TRACE_SELF_UPDATE_REEXEC=1`:
+`buzz-trace` checks npm before operational commands (when installed globally and writable via `npm`, `pnpm`, `yarn`, `bun`, or `volta`), applies newer stable updates automatically (including major version upgrades), and re-execs the command with `BUZZ_TRACE_SELF_UPDATE_REEXEC=1`:
 
 ```bash
 # Check latest published version without installing (exit 0 when reachable, 1 if unknown)
 buzz-trace self-update --check --json
 
-# Explicitly upgrade (required for major version bumps)
+# Explicitly check and upgrade immediately
 buzz-trace self-update
 
 # Skip automatic update check for a single invocation

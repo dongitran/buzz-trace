@@ -406,9 +406,10 @@ describe("self-update real local-registry E2E suite", () => {
 
     await compileCliToTempDir(compiledDistDir);
 
-    const [tarball071, tarball100] = await Promise.all([
+    const [tarball071, tarball100, tarball1000] = await Promise.all([
       packStubTarball(tmpRoot, "0.7.1"),
       packStubTarball(tmpRoot, "1.0.0"),
+      packStubTarball(tmpRoot, "10.0.0"),
     ]);
 
     const activeRegistry = new FakeNpmRegistry({
@@ -417,6 +418,7 @@ describe("self-update real local-registry E2E suite", () => {
     });
     activeRegistry.registerVersion("0.7.1", tarball071);
     activeRegistry.registerVersion("1.0.0", tarball100);
+    activeRegistry.registerVersion("10.0.0", tarball1000);
     registry = activeRegistry;
     await activeRegistry.start();
   }, 90_000);
@@ -644,23 +646,28 @@ describe("self-update real local-registry E2E suite", () => {
     );
   }, 20_000);
 
-  it("6. gates major upgrades in automatic mode and installs 1.0.0 via manual self-update --json with 1 dist-tags request", async () => {
+  it("6. automatically installs and re-execs cross-major 0.7.0 -> 10.0.0 upgrades, and supports manual self-update --json for 1.0.0", async () => {
     const activeRegistry = getRegistry();
-    activeRegistry.setLatest("1.0.0");
-    const ctx = createTestContext("0.7.0");
 
-    // Automatic run notifies on stderr and stays on 0.7.0.
-    const autoRun = await ctx.runCli(["install-skill", "--dry-run"]);
+    // Automatic cross-major jump (0.7.0 -> 10.0.0) installs and re-execs without gating.
+    activeRegistry.setLatest("10.0.0");
+    const autoCtx = createTestContext("0.7.0");
+    const autoRun = await autoCtx.runCli(["install-skill", "--dry-run"]);
     expect(autoRun.exitCode).toBe(0);
-    expect(autoRun.stdout).toContain("[dry-run]");
-    expect(autoRun.stderr).toContain("Major update available for buzz-trace: 0.7.0 -> 1.0.0.");
-    expect(autoRun.stderr).toContain('Run "buzz-trace self-update" to upgrade.');
-    expect(ctx.prefixInstall.readInstalledVersion()).toBe("0.7.0");
-    expect(activeRegistry.requests.some((r) => r.url.startsWith("/tarballs/"))).toBe(false);
+    expect(autoRun.stderr).toContain("Updating buzz-trace 0.7.0 -> 10.0.0...");
+    expect(autoRun.stderr).toContain("Updated buzz-trace to 10.0.0.");
+
+    const autoPayload = JSON.parse(autoRun.stdout.trim()) as StubPayload;
+    expect(autoPayload.version).toBe("10.0.0");
+    expect(autoPayload.argv).toEqual(["install-skill", "--dry-run"]);
+    expect(autoPayload.reexecEnv).toBe("1");
+    expect(autoCtx.prefixInstall.readInstalledVersion()).toBe("10.0.0");
 
     // Manual self-update --json installs 1.0.0 with exactly 1 dist-tags request.
+    activeRegistry.setLatest("1.0.0");
     activeRegistry.clearRequests();
-    const manualRun = await ctx.runCli(["self-update", "--json"]);
+    const ctx2 = createTestContext("0.7.0");
+    const manualRun = await ctx2.runCli(["self-update", "--json"]);
     expect(manualRun.exitCode).toBe(0);
     expect(manualRun.stderr).toBe("");
 
@@ -687,7 +694,7 @@ describe("self-update real local-registry E2E suite", () => {
     expect(report.result).toBe("updated");
     expect(report.updated_to).toBe("1.0.0");
 
-    expect(ctx.prefixInstall.readInstalledVersion()).toBe("1.0.0");
+    expect(ctx2.prefixInstall.readInstalledVersion()).toBe("1.0.0");
 
     const distTagRequests = activeRegistry.requests.filter(
       (r) => r.url === "/-/package/buzz-trace/dist-tags",
@@ -696,7 +703,7 @@ describe("self-update real local-registry E2E suite", () => {
     expect(activeRegistry.requests.some((r) => r.url === "/tarballs/1.0.0.tgz")).toBe(true);
 
     // Invoking the prefix binary now executes the newly installed 1.0.0 binary.
-    const postRun = await ctx.runCli(["--version"]);
+    const postRun = await ctx2.runCli(["--version"]);
     expect(postRun.exitCode).toBe(0);
     const postPayload = JSON.parse(postRun.stdout.trim()) as StubPayload;
     expect(postPayload.version).toBe("1.0.0");

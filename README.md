@@ -245,7 +245,7 @@ Defined once across every runtime that writes OpenInference `llm.token_count.*` 
 * **Safe and compact**: `calls` reads only numeric telemetry, model names, durations, and requested tool names — never prompt text or tool outputs. `--compact --json --flat` stays around ~80 tokens plus ~45–50 tokens per call (~460 tokens for an 8-call session, ~680 for a 3-turn 9-call session). For very long sessions, narrow with `--turn`, `--last`, or `--agent`. `--dialogue`, `--tool`, `--tool-input`, and `--failures` are refused before Phoenix is queried.
 
 ### 12. Automatic & Manual Self-Update (`buzz-trace self-update`)
-`buzz-trace` checks npm automatically before operational commands (when installed globally and writable via `npm`, `pnpm`, `yarn`, `bun`, or `volta`), caches results for 60 minutes, applies same-major stable updates in place, and transparently re-execs the command with `BUZZ_TRACE_SELF_UPDATE_REEXEC=1`. Major version upgrades (`X.0.0`) notify on `stderr` and wait for an explicit `buzz-trace self-update`.
+`buzz-trace` checks npm automatically before operational commands (when installed globally and writable via `npm`, `pnpm`, `yarn`, `bun`, or `volta`), caches results for 60 minutes, applies any newer stable updates in place (including cross-major upgrades such as `0.x.x -> 10.x.x`), and transparently re-execs the command with `BUZZ_TRACE_SELF_UPDATE_REEXEC=1`.
 
 ```bash
 # Check whether a newer stable release is published without installing

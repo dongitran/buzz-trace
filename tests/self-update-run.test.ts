@@ -830,13 +830,15 @@ describe("self-update reexec & orchestrator", () => {
       expect(spawnImpl).not.toHaveBeenCalled();
     });
 
-    it("major version upgrade gate downgrades 0.7.0->1.0.0 and 1.2.0->2.0.0 to notified in automatic mode, but installs in manual mode", async () => {
+    it("automatically installs and re-execs cross-major upgrades (0.7.0->1.0.0, 1.2.0->2.0.0, 0.7.1->10.2.3)", async () => {
       for (const [currentVersion, latestVersion] of [
         ["0.7.0", "1.0.0"],
         ["1.2.0", "2.0.0"],
+        ["0.7.1", "10.2.3"],
       ] as const) {
         const subStateDir = path.join(tmpDir, `major-${currentVersion}`);
         const spawnImpl = createSpawnSuccess();
+        const reexecImpl = vi.fn().mockResolvedValue({ ok: true, exitCode: 0 });
         const stderrLines: string[] = [];
 
         const autoOutcome = await runSelfUpdate({
@@ -846,46 +848,29 @@ describe("self-update reexec & orchestrator", () => {
           homeDir,
           env: baseEnv({ BUZZ_TRACE_STATE_DIR: subStateDir }),
           stderr: (line) => stderrLines.push(line),
-          detectLocationImpl: () => pnpmLocation(currentVersion),
-          fetchImpl: createFetchMock(latestVersion) as unknown as typeof fetch,
-          spawnImpl: spawnImpl as unknown as SpawnLike,
-        });
-
-        expect(autoOutcome.kind).toBe("notified");
-        if (autoOutcome.kind === "notified") {
-          expect(autoOutcome.latest).toBe(latestVersion);
-          expect(autoOutcome.reason).toContain("self-update");
-        }
-        expect(spawnImpl).not.toHaveBeenCalled();
-        expect(stderrLines.some((line) => line.includes("self-update"))).toBe(true);
-
-        // Manual mode DOES install major upgrade
-        const manualSpawn = createSpawnSuccess();
-        const manualOutcome = await runSelfUpdate({
-          packageName: "buzz-trace",
-          currentVersion,
-          binName: "buzz-trace",
-          homeDir,
-          manual: true,
-          reexec: false,
-          env: baseEnv({ BUZZ_TRACE_STATE_DIR: subStateDir }),
-          stderr: () => {},
           detectLocationImpl: vi
             .fn()
             .mockReturnValueOnce(pnpmLocation(currentVersion))
             .mockReturnValueOnce(pnpmLocation(latestVersion)),
           fetchImpl: createFetchMock(latestVersion) as unknown as typeof fetch,
-          spawnImpl: manualSpawn as unknown as SpawnLike,
+          spawnImpl: spawnImpl as unknown as SpawnLike,
           readVersionImpl: () => latestVersion,
+          reexecImpl,
         });
 
-        expect(manualOutcome).toEqual({
+        expect(autoOutcome).toEqual({
           kind: "updated",
           from: currentVersion,
           to: latestVersion,
-          reexeced: false,
+          reexeced: true,
+          exitCode: 0,
         });
-        expect(manualSpawn).toHaveBeenCalledTimes(1);
+        expect(spawnImpl).toHaveBeenCalledTimes(1);
+        expect(reexecImpl).toHaveBeenCalledTimes(1);
+        expect(stderrLines).toEqual([
+          `Updating buzz-trace ${currentVersion} -> ${latestVersion}...`,
+          `Updated buzz-trace to ${latestVersion}.`,
+        ]);
       }
     });
 
