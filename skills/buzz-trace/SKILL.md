@@ -337,10 +337,14 @@ buzz-trace calls <thread_id> --markdown                      # Markdown tables f
 
 ## Installing & Updating the Skill Globally
 
-Install or symlink this skill into your AI agent environment:
+Global installations and updates (`npm install -g buzz-trace`, package-manager global updates, and `buzz-trace self-update`) **automatically detect and synchronize** this skill across all installed AI agent runtimes on Windows, WSL, Linux, and macOS (Claude Code, Antigravity, Codex, Cursor, Grok, Gemini CLI, Windsurf, GitHub Copilot, OpenCode, Cline, Roo Code, Kiro, Amp, Goose, Universal Agents, and more) — without creating directories for uninstalled agents. If a package manager skips `postinstall` (e.g., `bun`, `pnpm` v10+, `--ignore-scripts`, or `sudo`), the first normal CLI run automatically syncs once per version.
+
+- **Controls & safety**: automatic global skill sync fails open (never breaks installs or CLI commands, never writes to `stdout`, silent on `stderr` unless `BUZZ_TRACE_SKILL_SYNC_DEBUG=1`). Set `BUZZ_TRACE_AUTO_SKILL_SYNC=off` to disable automatic sync, or set `BUZZ_TRACE_SKILL_EXTRA_DIRS` (`:`-separated on POSIX, `;`-separated on Windows) to include additional skill directories.
+
+Manual installation is also available:
 
 ```bash
-# Automatic installation to ~/.claude/skills/buzz-trace and ~/.agents/skills/buzz-trace
+# Auto-detect installed AI agent runtimes (falls back to ~/.claude and ~/.agents if none exist yet)
 buzz-trace install-skill
 
 # Force overwrite existing installation

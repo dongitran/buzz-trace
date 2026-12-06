@@ -189,6 +189,57 @@ describe("install-skill", () => {
     logSpy.mockRestore();
   });
 
+  it("should auto-detect installed AI agents when present in homedir and ignore host override env vars", () => {
+    const fakeHome = path.join(tmpDir, "detected-home");
+    const hostOverrideDir = path.join(tmpDir, "host-claude-override");
+    fs.mkdirSync(path.join(fakeHome, ".cursor"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".grok"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".gemini", "config"), { recursive: true });
+    fs.mkdirSync(hostOverrideDir, { recursive: true });
+
+    const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+    const prevCodexHome = process.env.CODEX_HOME;
+    process.env.CLAUDE_CONFIG_DIR = hostOverrideDir;
+    process.env.CODEX_HOME = hostOverrideDir;
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const code = runInstallSkill({ homedir: fakeHome });
+      expect(code).toBe(0);
+
+      expect(
+        fs.existsSync(path.join(fakeHome, ".cursor", "skills", "buzz-trace", "SKILL.md")),
+      ).toBe(true);
+      expect(
+        fs.existsSync(path.join(fakeHome, ".codex", "skills", "buzz-trace", "SKILL.md")),
+      ).toBe(true);
+      expect(
+        fs.existsSync(path.join(fakeHome, ".grok", "skills", "buzz-trace", "SKILL.md")),
+      ).toBe(true);
+      expect(
+        fs.existsSync(path.join(fakeHome, ".gemini", "config", "skills", "buzz-trace", "SKILL.md")),
+      ).toBe(true);
+
+      // Uninstalled agents and host override dir must NOT be touched
+      expect(fs.existsSync(path.join(fakeHome, ".claude"))).toBe(false);
+      expect(fs.existsSync(path.join(fakeHome, ".agents"))).toBe(false);
+      expect(fs.existsSync(path.join(hostOverrideDir, "skills"))).toBe(false);
+    } finally {
+      if (prevClaudeDir === undefined) {
+        delete process.env.CLAUDE_CONFIG_DIR;
+      } else {
+        process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+      }
+      if (prevCodexHome === undefined) {
+        delete process.env.CODEX_HOME;
+      } else {
+        process.env.CODEX_HOME = prevCodexHome;
+      }
+      logSpy.mockRestore();
+    }
+  });
+
   it("should ensure 'skills' is included in package.json files array for npm packaging", () => {
     const root = findPackageRoot();
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));

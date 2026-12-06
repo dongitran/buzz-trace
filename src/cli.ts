@@ -5,7 +5,6 @@
  */
 
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -15,12 +14,27 @@ import { ThreadAggregator, AnomalyDetector, ThreadQueryEngine, TraceDiffer, Cont
 import { JsonRenderer, MarkdownRenderer, TerminalRenderer, TranscriptRenderer, CallsRenderer } from "./formatters/index.js";
 import { ThreadTelemetry } from "./models.js";
 import {
+  detectInstallLocation,
   isTruthyFlag,
+  isUpgradableKind,
+  parsePolicy,
   readPackageMetadata,
+  readUpdateState,
+  REEXEC_MARKER_ENV,
+  resolveStatePaths,
   runSelfUpdate,
   runSelfUpdateCommand,
   sanitizeSingleLine,
+  writeUpdateState,
 } from "./self-update/index.js";
+import {
+  createSkillSyncDebugLogger,
+  detectInstalledGlobalTargets,
+  evaluateRuntimeSkillSyncPolicy,
+  stripWindowsExtendedPrefix,
+  syncInstalledGlobalSkills,
+  tryResolveUserHomeDir,
+} from "./skill-sync/index.js";
 
 const PKG_META = readPackageMetadata(import.meta.url, "buzz-trace");
 const VERSION = PKG_META.version;
@@ -42,7 +56,7 @@ COMMANDS:
   transcript <thread_id> Every request and response in order, whole: nothing cut (--dialogue: who said what)
   sessions              List recent active sessions and thread traces
   watch <thread_id>     Live monitor thread execution in real-time
-  install-skill         Install buzz-trace skill to AI agent runtimes (~/.claude, ~/.agents)
+  install-skill         Install buzz-trace skill to detected AI agent runtimes (Claude Code, Antigravity, Codex, Cursor, Grok, ...)
   self-update           Check for and install the latest buzz-trace release from npm
 
 OPTIONS:
@@ -87,6 +101,11 @@ AUTO-UPDATE:
   BUZZ_TRACE_NPM_REGISTRY               Custom npm registry URL override
   BUZZ_TRACE_STATE_DIR                  Cache and lockfile directory (default: $XDG_CACHE_HOME/buzz-trace)
   BUZZ_TRACE_UPDATE_DEBUG               Set to 1 to log self-update diagnostics to stderr
+
+AUTO-SKILL-SYNC:
+  BUZZ_TRACE_AUTO_SKILL_SYNC            on | off (default: auto-sync detected global AI agents on global install & self-update)
+  BUZZ_TRACE_SKILL_SYNC_DEBUG           Set to 1 to log global skill sync diagnostics to stderr
+  BUZZ_TRACE_SKILL_EXTRA_DIRS           Extra skill directories to sync (colon-separated on POSIX, semicolon-separated on Windows)
 `;
 
 /** One Phoenix client per Config, so a sign-in is done once for a command (`diff` reads two threads, `watch` polls). */
@@ -613,6 +632,123 @@ export function findPackageRoot(fromUrlOrPath?: string): string {
   return path.resolve(process.cwd());
 }
 
+const AGENT_ENV_OVERRIDE_KEYS = [
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "GROK_HOME",
+  "COPILOT_HOME",
+  "OPENCODE_CONFIG_DIR",
+  "GEMINI_CLI_HOME",
+  "VIBE_HOME",
+  "XDG_CONFIG_HOME",
+  "BUZZ_TRACE_SKILL_EXTRA_DIRS",
+] as const;
+
+function buildInstallSkillDetectionEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  stripHostOverrides: boolean,
+): NodeJS.ProcessEnv {
+  if (!stripHostOverrides) {
+    return baseEnv;
+  }
+  const sanitized: NodeJS.ProcessEnv = { ...baseEnv };
+  const stripLower = new Set(AGENT_ENV_OVERRIDE_KEYS.map((key) => key.toLowerCase()));
+  for (const key of Object.keys(sanitized)) {
+    if (stripLower.has(key.toLowerCase())) {
+      delete sanitized[key];
+    }
+  }
+  return sanitized;
+}
+
+function isSameSkillLinkTarget(
+  rawLinkTarget: string,
+  parentDir: string,
+  skillSourceDir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const cleanedLink = stripWindowsExtendedPrefix(rawLinkTarget);
+  const cleanedSource = stripWindowsExtendedPrefix(skillSourceDir);
+  const resolvedLink = path.resolve(parentDir, cleanedLink);
+  const resolvedSource = path.resolve(cleanedSource);
+  if (platform === "win32" || platform === "darwin") {
+    return resolvedLink.toLowerCase() === resolvedSource.toLowerCase();
+  }
+  return resolvedLink === resolvedSource;
+}
+
+function tryReexecFallbackSkillSync(): void {
+  const env = process.env;
+  const platform = process.platform;
+  const debugLog = createSkillSyncDebugLogger(env);
+
+  try {
+    const homeDir = tryResolveUserHomeDir({ env, platform });
+    if (homeDir === undefined) {
+      debugLog?.("re-exec skill sync skipped: could not resolve user home directory");
+      return;
+    }
+    const policyDecision = evaluateRuntimeSkillSyncPolicy({
+      env,
+      platform,
+      homeDir,
+      manual: false,
+    });
+    if (!policyDecision.allow) {
+      debugLog?.(`re-exec skill sync skipped: ${policyDecision.reason}`);
+      return;
+    }
+
+    const location = detectInstallLocation({
+      binPath: process.argv[1] ?? "",
+      packageName: "buzz-trace",
+      binName: "buzz-trace",
+      platform,
+      env,
+    });
+    if (!isUpgradableKind(location.kind) || location.packageDir === undefined) {
+      debugLog?.(`re-exec skill sync skipped: install kind ${location.kind} is not upgradable`);
+      return;
+    }
+
+    const statePaths = resolveStatePaths(env, homeDir);
+    const state = readUpdateState(statePaths.statePath);
+    if (state.skillSyncedVersion === VERSION) {
+      debugLog?.(`re-exec skill sync skipped: version ${VERSION} already synced`);
+      return;
+    }
+
+    const skillFile = path.join(location.packageDir, "skills", "buzz-trace", "SKILL.md");
+    if (!fs.existsSync(skillFile)) {
+      debugLog?.(`re-exec skill sync skipped: bundled skill not found at ${skillFile}`);
+      return;
+    }
+
+    const report = syncInstalledGlobalSkills({
+      packageDir: location.packageDir,
+      homeDir,
+      env,
+      platform,
+      debugLog,
+    });
+    if (report.ok) {
+      try {
+        const latestState = readUpdateState(statePaths.statePath);
+        writeUpdateState(statePaths.statePath, {
+          ...latestState,
+          skillSyncedVersion: VERSION,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        debugLog?.(`re-exec skill sync failed to persist state: ${sanitizeSingleLine(msg)}`);
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    debugLog?.(`re-exec skill sync failed safely: ${sanitizeSingleLine(msg)}`);
+  }
+}
+
 export interface InstallSkillOptions {
   target?: string;
   force?: boolean;
@@ -640,9 +776,30 @@ export function runInstallSkill(options: InstallSkillOptions = {}): number {
     }
     targetDirs.push(resolved);
   } else {
-    const home = options.homedir || os.homedir();
-    targetDirs.push(path.join(home, ".claude", "skills", "buzz-trace"));
-    targetDirs.push(path.join(home, ".agents", "skills", "buzz-trace"));
+    const hasExplicitHome = options.homedir !== undefined && options.homedir !== "";
+    const home = hasExplicitHome
+      ? options.homedir!
+      : tryResolveUserHomeDir({ env: process.env, platform: process.platform });
+    if (home === undefined) {
+      console.error(
+        "Error: Could not resolve user home directory. Pass --target <dir> to install explicitly.",
+      );
+      return 1;
+    }
+    const effectiveEnv = buildInstallSkillDetectionEnv(process.env, hasExplicitHome);
+    const detected = detectInstalledGlobalTargets({
+      homeDir: home,
+      env: effectiveEnv,
+      platform: process.platform,
+    });
+    if (detected.length > 0) {
+      for (const target of detected) {
+        targetDirs.push(target.skillDestDir);
+      }
+    } else {
+      targetDirs.push(path.join(home, ".claude", "skills", "buzz-trace"));
+      targetDirs.push(path.join(home, ".agents", "skills", "buzz-trace"));
+    }
   }
 
   console.log(`Installing buzz-trace skill from: ${skillSourceDir}`);
@@ -674,7 +831,7 @@ export function runInstallSkill(options: InstallSkillOptions = {}): number {
         if (stat.isSymbolicLink()) {
           try {
             const currentTarget = fs.readlinkSync(dest);
-            if (path.resolve(parentDir, currentTarget) === path.resolve(skillSourceDir) && !options.force) {
+            if (isSameSkillLinkTarget(currentTarget, parentDir, skillSourceDir) && !options.force) {
               console.log(`  [up-to-date] ${dest}`);
               successCount++;
               continue;
@@ -866,6 +1023,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         );
       }
     }
+  }
+
+  if (
+    KNOWN_COMMANDS.has(command) &&
+    command !== "self-update" &&
+    command !== "install-skill" &&
+    isTruthyFlag(process.env[REEXEC_MARKER_ENV]) &&
+    !values["no-update"] &&
+    parsePolicy(process.env.BUZZ_TRACE_AUTO_UPDATE) !== "off"
+  ) {
+    tryReexecFallbackSkillSync();
   }
 
   try {

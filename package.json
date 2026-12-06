@@ -1,6 +1,6 @@
 {
   "name": "buzz-trace",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Distributed Thread Observability & Diagnostic CLI for Multi-Agent Nostr Networks",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -24,6 +24,7 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "start": "node bin/buzz-trace.js",
+    "postinstall": "node bin/postinstall.js",
     "prepare": "husky",
     "prepublishOnly": "npm run typecheck && npm run lint && npm run test && npm run build"
   },

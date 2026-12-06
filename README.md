@@ -129,15 +129,25 @@ buzz-trace context <thread_id> --budget 200 --flat
 ```
 Prioritizes: (1) Root user intent, (2) Latest turn outcome, (3) Failed tools and error diagnostics, while pruning successful intermediate chatter.
 
-### 5. Install Global AI Skill
-Integrates `buzz-trace` directly into Claude Code and cross-agent environments (`~/.claude/skills` and `~/.agents/skills`):
+### 5. Automatic Global AI Skill Sync & `buzz-trace install-skill`
+Installing or upgrading `buzz-trace` globally (`npm install -g buzz-trace`, package-manager global updates, or `buzz-trace self-update`) **automatically detects and synchronizes** the bundled `buzz-trace` skill into every installed AI coding agent on **Windows, WSL, Linux, and macOS**:
+
+* **Auto-detected global agent runtimes**: Claude Code (`~/.claude`, `$CLAUDE_CONFIG_DIR`), Antigravity (`~/.gemini/config`, legacy `~/.gemini/antigravity`, `~/.gemini/antigravity-cli`), Codex (`~/.codex`, `$CODEX_HOME`), Cursor (`~/.cursor`), Grok (`~/.grok`, `$GROK_HOME`), Gemini CLI (`$GEMINI_CLI_HOME/.gemini` or `~/.gemini` marker-gated on `skills/`, `settings.json`, `oauth_creds.json`, `google_accounts.json`, or `extensions/`), Windsurf (`~/.codeium/windsurf`, `~/.windsurf`), GitHub Copilot (`~/.copilot`, `$COPILOT_HOME`), OpenCode (`$OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode`, `~/.opencode`), Cline (`~/.cline`), Roo Code (`~/.roo`), Kiro CLI (`~/.kiro`), Amp (`$XDG_CONFIG_HOME/amp` → `$XDG_CONFIG_HOME/agents/skills`), Goose (`$XDG_CONFIG_HOME/goose`), Factory Droid (`~/.factory`), OpenHands (`~/.openhands`), Trae / Trae CN (`~/.trae`, `~/.trae-cn`), Kilo Code (`~/.kilo`, `~/.kilocode`), Augment (`~/.augment`), Continue (`~/.continue`), Junie (`~/.junie`), Qwen Code (`~/.qwen`), Mistral Vibe (`~/.vibe`, `$VIBE_HOME`), Universal Agents (`~/.agents`), plus any custom directories in `BUZZ_TRACE_SKILL_EXTRA_DIRS`.
+* **Never pollutes uninstalled agents**: only syncs into agent roots that already exist on disk, deduplicates symlinked `skills/` directories, preserves valid shared user symlinks, replaces dangling links, and prunes stale files via atomic swap with rollback (plus in-place per-file fallback for locked Windows directories).
+* **Works even when `postinstall` is skipped**: `self-update` syncs directly after verifying the new release (even with `--ignore-scripts`), and operational CLI runs perform an opportunistic one-time sync per version (`skillSyncedVersion` in `update-state.json`) when package managers like `bun`, `pnpm` v10+, `--ignore-scripts`, or `sudo` installs skip `postinstall`.
+* **Fail-open & silent**: automatic skill sync never writes to `stdout`, never writes to `stderr` unless `BUZZ_TRACE_SKILL_SYNC_DEBUG=1` (or `BUZZ_TRACE_UPDATE_DEBUG=1`), isolates per-target permission errors, skips local installs, `CI`, test runners, dry-runs, ephemeral runners (`npx`/`dlx`/`bunx`), and POSIX `sudo` (including root UID with a non-root `$HOME`), and can be disabled anytime with `BUZZ_TRACE_AUTO_SKILL_SYNC=off`.
+
+You can also run manual skill installation at any time:
 ```bash
-# Install or symlink skill globally
+# Auto-detect installed agents (falls back to ~/.claude and ~/.agents if none exist yet)
 buzz-trace install-skill
 
 # Force overwrite or preview actions
 buzz-trace install-skill --force
 buzz-trace install-skill --dry-run
+
+# Install to a specific custom directory
+buzz-trace install-skill --target /path/to/custom/skills
 ```
 
 ### 6. Markdown Report Generation
@@ -443,6 +453,9 @@ Compact `calls` JSON (`--compact --json --flat`) uses short keys (`in`, `fresh`,
 | `BUZZ_TRACE_STATE_DIR` | – | `$XDG_CACHE_HOME/buzz-trace` | Directory for `update-state.json` and `update.lock` |
 | `BUZZ_TRACE_UPDATE_DEBUG` | – | `0` | Set to `1` to emit `[self-update]` diagnostics on `stderr` |
 | `BUZZ_TRACE_SELF_UPDATE_REEXEC` | – | unset | Internal loop guard set to `1` in re-execed child processes |
+| `BUZZ_TRACE_AUTO_SKILL_SYNC` | – | `on` (global installs) | Automatic global AI skill sync policy: `on` or `off` (skips local installs, `CI`, tests, dry-run, `npx`/`dlx`/`bunx`, and POSIX `sudo` when unset) |
+| `BUZZ_TRACE_SKILL_SYNC_DEBUG` | – | `0` | Set to `1` to emit `[buzz-trace:skill-sync]` diagnostics on `stderr` |
+| `BUZZ_TRACE_SKILL_EXTRA_DIRS` | – | unset | Extra existing skill directories to synchronize (`:`-separated on POSIX, `;`-separated on Windows) |
 | `NO_UPDATE_NOTIFIER` | `--no-update` | unset | Disables automatic update checks when `BUZZ_TRACE_AUTO_UPDATE` is unset |
 
 ---

@@ -264,6 +264,57 @@ describe("self-update state store & lock", () => {
       expect(original.lastFailureAt).toBe("2026-12-06T11:00:00.000Z");
       expect(original.lastFailureReason).toBe("ETIMEDOUT");
     });
+
+    it("round-trips skillSyncedVersion cleanly while still rejecting version: 2 and unknown keys", () => {
+      const statePath = path.join(tmpDir, "skill-sync-state", "update-state.json");
+      const withSkillSync: UpdateState = {
+        version: 1,
+        checkedAt: "2026-12-06T12:00:00.000Z",
+        latest: "0.8.0",
+        skillSyncedVersion: "0.8.0",
+        lastFailureAt: "2026-12-06T11:00:00.000Z",
+        lastFailureReason: "offline",
+      };
+
+      writeUpdateState(statePath, withSkillSync);
+      expect(readUpdateState(statePath)).toStrictEqual(withSkillSync);
+      expect(clearFailure(readUpdateState(statePath))).toStrictEqual({
+        version: 1,
+        checkedAt: "2026-12-06T12:00:00.000Z",
+        latest: "0.8.0",
+        skillSyncedVersion: "0.8.0",
+      });
+
+      // Preserves valid skillSyncedVersion while stripping unknown keys and dropping malformed fields
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({
+          version: 1,
+          skillSyncedVersion: "0.8.0",
+          unknownExtra: "stripped",
+        }),
+        "utf8",
+      );
+      expect(readUpdateState(statePath)).toStrictEqual({
+        version: 1,
+        skillSyncedVersion: "0.8.0",
+      });
+
+      // Rejects blank / non-string skillSyncedVersion and version: 2
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({ version: 1, skillSyncedVersion: "   " }),
+        "utf8",
+      );
+      expect(readUpdateState(statePath)).toStrictEqual({ version: 1 });
+
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({ version: 2, skillSyncedVersion: "0.8.0" }),
+        "utf8",
+      );
+      expect(readUpdateState(statePath)).toStrictEqual(EMPTY_UPDATE_STATE);
+    });
   });
 
   describe("isPidAlive", () => {
