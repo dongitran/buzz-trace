@@ -31,7 +31,6 @@ import {
 } from "./registry.js";
 import { sanitizeSingleLine } from "./sanitize.js";
 import {
-  isMajorUpgrade,
   isNewerStableRelease,
   parseSemver,
   parseStrictStableVersion,
@@ -494,7 +493,7 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
       return { kind: "notified", latest, reason: cleanReason };
     };
 
-    // Step 4: Policy notify-only, major version upgrade gate, and 24h install retry backoff.
+    // Step 4: Policy notify-only and 24h install retry backoff.
     if (policy.mode === "notify") {
       const hint = location.writable
         ? `Run "${options.binName} self-update" or "${manualCmd}".`
@@ -502,14 +501,6 @@ export async function runSelfUpdate(options: RunSelfUpdateOptions): Promise<Self
       return notifyAndReturn(
         policy.reason,
         `Update available for ${options.packageName}: ${options.currentVersion} -> ${latest}. ${hint}`,
-      );
-    }
-
-    if (!manual && isMajorUpgrade(latest, options.currentVersion)) {
-      const reason = `major version upgrade (${options.currentVersion} -> ${latest}) requires manual "${options.binName} self-update"`;
-      return notifyAndReturn(
-        reason,
-        `Major update available for ${options.packageName}: ${options.currentVersion} -> ${latest}. Run "${options.binName} self-update" to upgrade.`,
       );
     }
 
