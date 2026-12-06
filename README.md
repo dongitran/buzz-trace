@@ -244,6 +244,24 @@ Defined once across every runtime that writes OpenInference `llm.token_count.*` 
 * **Cost fallback**: when spans carry no `llm.cost.total`, buzz-trace reads Phoenix's server-side `costSummary` via read-only `GET /graphql` using the same credentials (no writes, no extra credentials), and labels the provenance `(Phoenix)` / `cost_source: "phoenix"`. Models unpriced in Phoenix (`cost == 0` with `tokens > 0`) stay uncosted (`null`) rather than reporting `$0.0000`.
 * **Safe and compact**: `calls` reads only numeric telemetry, model names, durations, and requested tool names — never prompt text or tool outputs. `--compact --json --flat` stays around ~80 tokens plus ~45–50 tokens per call (~460 tokens for an 8-call session, ~680 for a 3-turn 9-call session). For very long sessions, narrow with `--turn`, `--last`, or `--agent`. `--dialogue`, `--tool`, `--tool-input`, and `--failures` are refused before Phoenix is queried.
 
+### 12. Automatic & Manual Self-Update (`buzz-trace self-update`)
+`buzz-trace` checks npm automatically before operational commands (when installed globally and writable via `npm`, `pnpm`, `yarn`, `bun`, or `volta`), caches results for 60 minutes, applies same-major stable updates in place, and transparently re-execs the command with `BUZZ_TRACE_SELF_UPDATE_REEXEC=1`. Major version upgrades (`X.0.0`) notify on `stderr` and wait for an explicit `buzz-trace self-update`.
+
+```bash
+# Check whether a newer stable release is published without installing
+buzz-trace self-update --check
+buzz-trace self-update --check --json
+
+# Upgrade an eligible global installation in place
+buzz-trace self-update
+
+# Skip the automatic pre-command check for a single run
+buzz-trace query <thread_id> --no-update --compact --json
+```
+
+* **Zero surprises**: automatic checks never run on `--help`, `--version`, `self-update`, unknown commands, `--no-update`, `CI`, `NODE_ENV=test`, `VITEST`, `NO_UPDATE_NOTIFIER`, local checkouts, or ephemeral `npx`/`dlx`/`bunx` runs. JSON/compact runs (`--json`, `--compact`, `--flat`) suppress `stderr` update notices unless `BUZZ_TRACE_UPDATE_DEBUG=1`.
+* **Fail-open & locked**: uses an atomic PID/token lockfile (`update.lock`), 15-minute failure backoff, 24-hour install-retry backoff, and never blocks or breaks your command if npm or the network is unavailable.
+
 ---
 
 ## 🧾 Which Turn Posted a Message?
@@ -419,6 +437,13 @@ Compact `calls` JSON (`--compact --json --flat`) uses short keys (`in`, `fresh`,
 | `PHOENIX_EMAIL`, `PHOENIX_PASSWORD` | – | none | Sign in when there is no API key (environment only) |
 | `PHOENIX_UI_ENDPOINT` | `--ui-endpoint` | the endpoint | Base URL of the links into the Phoenix UI |
 | `NO_COLOR` | `--no-color` | `0` | Disables ANSI terminal coloring |
+| `BUZZ_TRACE_AUTO_UPDATE` | `--no-update` | `on` (writable global) | Auto-update policy: `on`, `notify`, or `off` (skips `CI`, `NODE_ENV=test`, `VITEST`, `NO_UPDATE_NOTIFIER` when unset) |
+| `BUZZ_TRACE_UPDATE_INTERVAL_MINUTES` | – | `60` | Minutes between cached npm registry checks (`0` disables caching) |
+| `BUZZ_TRACE_NPM_REGISTRY` | – | npm config / `registry.npmjs.org` | Custom npm registry URL (`https://`, or `http://` for loopback only) |
+| `BUZZ_TRACE_STATE_DIR` | – | `$XDG_CACHE_HOME/buzz-trace` | Directory for `update-state.json` and `update.lock` |
+| `BUZZ_TRACE_UPDATE_DEBUG` | – | `0` | Set to `1` to emit `[self-update]` diagnostics on `stderr` |
+| `BUZZ_TRACE_SELF_UPDATE_REEXEC` | – | unset | Internal loop guard set to `1` in re-execed child processes |
+| `NO_UPDATE_NOTIFIER` | `--no-update` | unset | Disables automatic update checks when `BUZZ_TRACE_AUTO_UPDATE` is unset |
 
 ---
 

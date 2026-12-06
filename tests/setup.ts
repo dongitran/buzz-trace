@@ -1,6 +1,6 @@
 /**
- * Every test runs on an empty machine: a home of its own and none of the developer's PHOENIX_* variables, so a test passes
- * or fails with the code and not with the machine it runs on.
+ * Every test runs on an empty machine: a home of its own and none of the developer's PHOENIX_* or BUZZ_TRACE_* / XDG cache
+ * variables, so a test passes or fails with the code and not with the machine it runs on.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -18,6 +18,14 @@ for (const name of [
   "PHOENIX_API_KEY",
   "PHOENIX_EMAIL",
   "PHOENIX_PASSWORD",
+  "XDG_CACHE_HOME",
+  "BUZZ_TRACE_AUTO_UPDATE",
+  "BUZZ_TRACE_UPDATE_INTERVAL_MINUTES",
+  "BUZZ_TRACE_NPM_REGISTRY",
+  "BUZZ_TRACE_STATE_DIR",
+  "BUZZ_TRACE_UPDATE_DEBUG",
+  "BUZZ_TRACE_SELF_UPDATE_REEXEC",
+  "NO_UPDATE_NOTIFIER",
 ]) {
   delete process.env[name];
 }

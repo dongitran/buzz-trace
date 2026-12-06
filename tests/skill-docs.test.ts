@@ -116,4 +116,23 @@ describe("what the docs and the code say about sources", () => {
     const pkg = JSON.parse(read("package.json")) as { dependencies?: Record<string, string> };
     expect(Object.keys(pkg.dependencies ?? {})).toEqual(["gpt-tokenizer"]);
   });
+
+  it("README, SKILL.md, and CHANGELOG (under ## [0.7.0]) document buzz-trace self-update, --no-update, and BUZZ_TRACE_AUTO_UPDATE", () => {
+    const readme = read("README.md");
+    const skill = read("skills/buzz-trace/SKILL.md");
+    const changelog = read("CHANGELOG.md");
+
+    for (const part of ["buzz-trace self-update", "--no-update", "BUZZ_TRACE_AUTO_UPDATE"]) {
+      expect(readme, `README mentions ${part}`).toContain(part);
+      expect(skill, `SKILL.md mentions ${part}`).toContain(part);
+    }
+
+    const start = changelog.indexOf("## [0.7.0]");
+    expect(start).toBeGreaterThan(-1);
+    const nextSection = changelog.indexOf("## [", start + 5);
+    const entry = nextSection === -1 ? changelog.slice(start) : changelog.slice(start, nextSection);
+    for (const part of ["buzz-trace self-update", "--no-update", "BUZZ_TRACE_AUTO_UPDATE"]) {
+      expect(entry, `CHANGELOG [0.7.0] mentions ${part}`).toContain(part);
+    }
+  });
 });
