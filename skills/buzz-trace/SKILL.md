@@ -52,6 +52,9 @@ Distributed thread observability, AI query engine, and telemetry diagnostic CLI 
 | Full human-readable terminal view | `buzz-trace inspect <thread_id> [--project <community>]` | Terminal UI |
 | Watch live thread execution | `buzz-trace watch <thread_id> [--interval 2.0]` | Interactive |
 | List recent thread sessions | `buzz-trace sessions [--limit 10] [--project <community>]` | Terminal UI |
+| Check for CLI updates without installing | `buzz-trace self-update --check --json` | JSON report |
+| Upgrade global CLI installation | `buzz-trace self-update` | Key/value or JSON |
+| Skip automatic update check for one run | `buzz-trace query <thread_id> --no-update --compact --json` | Same as command |
 
 > [!NOTE]
 > buzz-trace reads the Phoenix server named by `PHOENIX_ENDPOINT` or `PHOENIX_URL` (or `--endpoint`), and finds the project from the thread: no `--project` is needed. Pass `--project <community>` only to look in that project alone.
@@ -346,3 +349,23 @@ buzz-trace install-skill --force
 # Preview actions without modifying filesystem
 buzz-trace install-skill --dry-run
 ```
+
+---
+
+## Self-Update & Auto-Update Controls
+
+`buzz-trace` checks npm before operational commands (when installed globally and writable via `npm`, `pnpm`, `yarn`, `bun`, or `volta`), applies same-major stable updates automatically, and re-execs the command with `BUZZ_TRACE_SELF_UPDATE_REEXEC=1`:
+
+```bash
+# Check latest published version without installing (exit 0 when reachable, 1 if unknown)
+buzz-trace self-update --check --json
+
+# Explicitly upgrade (required for major version bumps)
+buzz-trace self-update
+
+# Skip automatic update check for a single invocation
+buzz-trace query <thread_id> --no-update --compact --json
+```
+
+- **Environment variables**: `BUZZ_TRACE_AUTO_UPDATE` (`on` | `notify` | `off`), `BUZZ_TRACE_UPDATE_INTERVAL_MINUTES` (default `60`), `BUZZ_TRACE_NPM_REGISTRY` (custom HTTPS or loopback HTTP registry), `BUZZ_TRACE_STATE_DIR` (cache/lock directory, default `$XDG_CACHE_HOME/buzz-trace`), `BUZZ_TRACE_UPDATE_DEBUG` (`1` logs diagnostics to `stderr`), `NO_UPDATE_NOTIFIER` (honored when `BUZZ_TRACE_AUTO_UPDATE` is unset).
+- **Agent & CI safety**: automatic checks skip `--help`, `--version`, `self-update`, unknown commands, `--no-update`, `CI`, `NODE_ENV=test`, `VITEST`, `npx`/`dlx`/`bunx`, and local checkouts; `--json`/`--compact`/`--flat` suppresses `stderr` update notices; all update errors fail open so the requested command still runs.

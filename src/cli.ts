@@ -12,13 +12,18 @@ import { parseArgs } from "node:util";
 import { PhoenixClient, type PhoenixSession } from "./clients/index.js";
 import { Config, ConfigOptions } from "./config.js";
 import { ThreadAggregator, AnomalyDetector, ThreadQueryEngine, TraceDiffer, ContextSummarizer, TranscriptBuilder, extractDialogue, CallsBuilder } from "./engine/index.js";
-import { createRequire } from "node:module";
 import { JsonRenderer, MarkdownRenderer, TerminalRenderer, TranscriptRenderer, CallsRenderer } from "./formatters/index.js";
 import { ThreadTelemetry } from "./models.js";
+import {
+  isTruthyFlag,
+  readPackageMetadata,
+  runSelfUpdate,
+  runSelfUpdateCommand,
+  sanitizeSingleLine,
+} from "./self-update/index.js";
 
-const require = createRequire(import.meta.url);
-const pkg = require("../package.json") as { version: string };
-const VERSION = pkg.version || "0.6.0";
+const PKG_META = readPackageMetadata(import.meta.url, "buzz-trace");
+const VERSION = PKG_META.version;
 
 const HELP_TEXT = `
 buzz-trace ${VERSION}
@@ -38,6 +43,7 @@ COMMANDS:
   sessions              List recent active sessions and thread traces
   watch <thread_id>     Live monitor thread execution in real-time
   install-skill         Install buzz-trace skill to AI agent runtimes (~/.claude, ~/.agents)
+  self-update           Check for and install the latest buzz-trace release from npm
 
 OPTIONS:
   --endpoint <url>      Arize Phoenix server (default: $PHOENIX_ENDPOINT, else $PHOENIX_URL, else http://localhost:6006)
@@ -60,6 +66,8 @@ OPTIONS:
   --target <dir>        Explicit target directory for install-skill
   --force               Force overwrite existing skill files/symlinks
   --dry-run             Preview install-skill actions without writing to disk
+  --check               Check for updates without installing (for self-update)
+  --no-update           Skip automatic update check for this command
   --markdown            Output GitHub/GitLab Markdown report
   --verbose, -v         Include verbose details (transcript: the whole prompt and a line per model call)
   --no-color            Disable ANSI color codes
@@ -72,6 +80,13 @@ AUTHENTICATION (a Phoenix with authentication on):
   PHOENIX_API_KEY                       a Phoenix API key (Bearer)
   PHOENIX_EMAIL + PHOENIX_PASSWORD      sign in instead, when there is no key (the session is refreshed when it expires)
   Credentials are read from the environment only, and are never printed.
+
+AUTO-UPDATE:
+  BUZZ_TRACE_AUTO_UPDATE                on | notify | off (default: on for writable global installs; skips CI/test/npx)
+  BUZZ_TRACE_UPDATE_INTERVAL_MINUTES    Minutes between cached registry checks (default: 60)
+  BUZZ_TRACE_NPM_REGISTRY               Custom npm registry URL override
+  BUZZ_TRACE_STATE_DIR                  Cache and lockfile directory (default: $XDG_CACHE_HOME/buzz-trace)
+  BUZZ_TRACE_UPDATE_DEBUG               Set to 1 to log self-update diagnostics to stderr
 `;
 
 /** One Phoenix client per Config, so a sign-in is done once for a command (`diff` reads two threads, `watch` polls). */
@@ -579,13 +594,11 @@ export async function runWatch(
 }
 
 export function findPackageRoot(fromUrlOrPath?: string): string {
+  if (!fromUrlOrPath) {
+    return PKG_META.packageDir;
+  }
   try {
-    let curr: string;
-    if (fromUrlOrPath) {
-      curr = fromUrlOrPath.startsWith("file:") ? path.dirname(fileURLToPath(fromUrlOrPath)) : path.resolve(fromUrlOrPath);
-    } else {
-      curr = path.dirname(fileURLToPath(import.meta.url));
-    }
+    let curr = fromUrlOrPath.startsWith("file:") ? path.dirname(fileURLToPath(fromUrlOrPath)) : path.resolve(fromUrlOrPath);
 
     while (curr !== path.dirname(curr)) {
       const pkgJsonPath = path.join(curr, "package.json");
@@ -719,6 +732,20 @@ export function runInstallSkill(options: InstallSkillOptions = {}): number {
   return successCount > 0 ? 0 : 1;
 }
 
+const KNOWN_COMMANDS = new Set([
+  "inspect",
+  "query",
+  "analyze",
+  "diff",
+  "context",
+  "calls",
+  "transcript",
+  "sessions",
+  "watch",
+  "install-skill",
+  "self-update",
+]);
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const optionsConfig = {
     endpoint: { type: "string" as const },
@@ -745,6 +772,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     target: { type: "string" as const },
     force: { type: "boolean" as const, default: false },
     "dry-run": { type: "boolean" as const, default: false },
+    check: { type: "boolean" as const, default: false },
+    "no-update": { type: "boolean" as const, default: false },
     markdown: { type: "boolean" as const, default: false },
     dialogue: { type: "boolean" as const, default: false },
     verbose: { type: "boolean" as const, short: "v", default: false },
@@ -814,6 +843,30 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     verbose: values.verbose,
     noColor: values["no-color"],
   };
+
+  if (KNOWN_COMMANDS.has(command) && command !== "self-update") {
+    try {
+      const outcome = await runSelfUpdate({
+        packageName: "buzz-trace",
+        currentVersion: VERSION,
+        binName: "buzz-trace",
+        command,
+        argv,
+        noUpdateFlag: values["no-update"],
+        quiet: isJsonPreferred,
+      });
+      if (outcome.kind === "updated" && outcome.reexeced) {
+        return outcome.exitCode ?? 0;
+      }
+    } catch (err) {
+      if (isTruthyFlag(process.env.BUZZ_TRACE_UPDATE_DEBUG)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(
+          `${sanitizeSingleLine(`[self-update] unexpected hook error: ${msg}`)}\n`,
+        );
+      }
+    }
+  }
 
   try {
     switch (command) {
@@ -937,6 +990,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
           force: values.force,
           dryRun: values["dry-run"],
         });
+      }
+      case "self-update": {
+        const res = await runSelfUpdateCommand({
+          packageName: "buzz-trace",
+          currentVersion: VERSION,
+          binName: "buzz-trace",
+          checkOnly: values.check,
+          json: isJsonPreferred,
+          flat: values.flat,
+        });
+        console.log(res.output);
+        return res.exitCode;
       }
       default: {
         console.error(`Unknown command: ${command}`);

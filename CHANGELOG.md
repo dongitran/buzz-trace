@@ -5,6 +5,32 @@ All notable changes to `buzz-trace` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-06
+
+`buzz-trace` now checks npm for newer stable releases and automatically updates writable global installations before running
+operational commands, while failing open on any network or install error and skipping ephemeral runners, tests, CI, and
+structured JSON output noise.
+
+### Added
+- **`buzz-trace self-update [--check] [--json] [--flat]`**: manual update command with read-only `--check` mode, structured JSON
+  diagnostics (`package`, `installed`, `latest`, `update_available`, `install_kind`, `writable`, `policy`, `registry`, `state_dir`,
+  `result`), and in-place upgrades across `npm`, `pnpm`, `yarn`, `bun`, and `volta` global installs.
+- **Automatic pre-command self-update (`src/self-update/`)**: runs before operational commands (`inspect`, `query`, `analyze`,
+  `diff`, `context`, `calls`, `transcript`, `sessions`, `watch`, `install-skill`), applies same-major stable updates in place with
+  post-install `package.json` verification and transparent re-exec (`BUZZ_TRACE_SELF_UPDATE_REEXEC=1`), and prompts on `stderr`
+  for major upgrades (requiring explicit `buzz-trace self-update`).
+- **`--no-update` CLI flag & `BUZZ_TRACE_*` configuration**:
+  - `BUZZ_TRACE_AUTO_UPDATE`: `on` | `notify` | `off` (skips `CI`, `NODE_ENV=test`, `VITEST`, `NO_UPDATE_NOTIFIER` when unset).
+  - `BUZZ_TRACE_UPDATE_INTERVAL_MINUTES`: cached check TTL in minutes (default `60`).
+  - `BUZZ_TRACE_NPM_REGISTRY`: custom npm registry override (`https://` or loopback `http://`), falling back to `npm_config_registry`, `~/.npmrc`, and `https://registry.npmjs.org`.
+  - `BUZZ_TRACE_STATE_DIR`: cache & lockfile directory override (default `$XDG_CACHE_HOME/buzz-trace`, else `~/.cache/buzz-trace`) using atomic `0o600`/`0o700` state files, PID/token stale-safe `update.lock`, 15-minute failure backoff, and 24-hour install-retry/notice backoff.
+  - `BUZZ_TRACE_UPDATE_DEBUG`: logs `[self-update]` diagnostics to `stderr`.
+- **Public library re-exports (`src/index.ts`)**: re-exports `./self-update/index.js` alongside existing CLI and telemetry exports.
+
+### Changed
+- `src/cli.ts` resolves package version metadata via `readPackageMetadata` instead of `createRequire("../package.json")`, preserving `findPackageRoot` and zero new runtime dependencies (`gpt-tokenizer` only).
+- `tests/setup.ts` clears `XDG_CACHE_HOME`, `BUZZ_TRACE_*`, and `NO_UPDATE_NOTIFIER` environment variables at test startup for machine-independent test runs.
+
 ## [0.6.0] - 2026-12-05
 
 Runtimes now export one `LLM` span per model call with prompt, cache read/write, completion, and reasoning token counts, yet
